@@ -128,10 +128,13 @@ echo "IO error: ", e.msg
 `nimble test` runs the full suite without any external server: each
 integration test starts a mock SSH server (Python 3 + asyncssh) on
 127.0.0.1:2223, runs against it, and stops it again. Install the mock
-dependency once with:
+dependency once in a venv (system-wide installs may be blocked by
+PEP 668 externally-managed environments):
 
 ```bash
-pip install -r tests/mock_sshd/requirements.txt
+python3 -m venv .venv-mock
+.venv-mock/bin/python -m pip install -r tests/mock_sshd/requirements.txt
+export SSH2_TEST_PYTHON=$PWD/.venv-mock/bin/python
 ```
 
 If Python/asyncssh is unavailable, the integration tests skip gracefully

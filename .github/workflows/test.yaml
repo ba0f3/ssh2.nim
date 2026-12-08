@@ -18,6 +18,12 @@ jobs:
             echo "C:/msys64/mingw64/bin" >> "$GITHUB_PATH" ;;
         esac
       pre-test-command: |
+        # Mock SSH server deps go into a venv: system-wide pip installs
+        # are blocked on some runners (PEP 668 externally-managed
+        # environments), and a venv behaves the same on every OS.
         if command -v python3 >/dev/null; then PY=python3; else PY=python; fi
-        "$PY" -m pip install -r tests/mock_sshd/requirements.txt
+        "$PY" -m venv .venv-mock
+        if [ "$RUNNER_OS" = "Windows" ]; then VPY="$GITHUB_WORKSPACE/.venv-mock/Scripts/python.exe"; else VPY="$GITHUB_WORKSPACE/.venv-mock/bin/python"; fi
+        "$VPY" -m pip install -r tests/mock_sshd/requirements.txt
+        echo "SSH2_TEST_PYTHON=$VPY" >> "$GITHUB_ENV"
         echo "SSH2_TEST_REQUIRE_MOCK=1" >> "$GITHUB_ENV"
