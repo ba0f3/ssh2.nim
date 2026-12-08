@@ -83,14 +83,19 @@ proc uploadFile*(scp: SCPClient, localPath, remotePath: string) {.async.} =
   while true:
     bytesRead = f.readBuffer(addr buffer, buffer.len)
     if bytesRead <= 0: break
-    while true:
-      bytesWrite = channel.channel_write(cast[cstring](addr buffer[0]), bytesRead)
-      if bytesWrite == LIBSSH2_ERROR_EAGAIN:
+    # channel_write may write fewer bytes than requested (flow
+    # control), so advance through the buffer until it is drained.
+    var offset = 0
+    while offset < bytesRead:
+      bytesWrite = channel.channel_write(
+        cast[cstring](addr buffer[offset]), bytesRead - offset)
+      if bytesWrite == LIBSSH2_ERROR_EAGAIN or bytesWrite == 0:
         discard waitsocket(scp.session, scp.socket)
+      elif bytesWrite < 0:
+        raise newException(SSHException,
+          &"scp: fail to write data: error {bytesWrite} after {offset} of {bytesRead} bytes")
       else:
-        break
-    if bytesWrite != bytesRead:
-      raise newException(SSHException, &"scp: fail to write data: {bytesWrite} wrote, {bytesRead} expected")
+        inc(offset, bytesWrite)
 
   wait(scp.session, scp.socket, channel.channel_send_eof())
   wait(scp.session, scp.socket, channel.channel_wait_eof())

@@ -116,14 +116,18 @@ proc put*(client: SFTPClient, localPath, remotePath: string) {.async.} =
   while true:
     bytesRead = f.readBuffer(addr buffer, buffer.len)
     if bytesRead <= 0: break
-    while true:
-      bytesWrite = handle.sftp_write(addr buffer, bytesRead)
-      if bytesWrite == LIBSSH2_ERROR_EAGAIN:
+    # sftp_write may write fewer bytes than requested, so advance
+    # through the buffer until it is drained.
+    var offset = 0
+    while offset < bytesRead:
+      bytesWrite = handle.sftp_write(addr buffer[offset], bytesRead - offset)
+      if bytesWrite == LIBSSH2_ERROR_EAGAIN or bytesWrite == 0:
         discard waitsocket(client.session, client.socket)
+      elif bytesWrite < 0:
+        raise newException(SSHException,
+          &"sftp: fail to write data: error {bytesWrite} after {offset} of {bytesRead} bytes")
       else:
-        break
-    if bytesWrite != bytesRead:
-      raise newException(SSHException, &"sftp: fail to write data: {bytesWrite} wrote, {bytesRead} expected")
+        inc(offset, bytesWrite)
   discard handle.sftp_close()
 
 proc get*(client: SFTPClient, remotePath, localPath: string) {.async.} =
