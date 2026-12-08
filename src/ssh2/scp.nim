@@ -66,6 +66,11 @@ proc uploadFile*(scp: SCPClient, localPath, remotePath: string) {.async.} =
     f: File
   if not localPath.fileExists():
     raise newException(FileNotFoundException, &"{localPath}: No such file or directory")
+  # Open the source before creating the remote file: scp_send with an
+  # existing destination truncates it, which must not happen if the
+  # source then turns out to be unreadable.
+  f = open(localPath, fmRead)
+  defer: f.close()
   let st = stat(localPath)
   while true:
     channel = scp.session.scp_send(remotePath, st.st_mode.int and 0777, st.st_size.int)
@@ -75,8 +80,6 @@ proc uploadFile*(scp: SCPClient, localPath, remotePath: string) {.async.} =
       raise newException(SSHException, &"scp: {remotePath}: {errmsg}")
     else:
       discard waitsocket(scp.session, scp.socket)
-  f = open(localPath, fmRead)
-  defer: f.close()
   while true:
     bytesRead = f.readBuffer(addr buffer, buffer.len)
     if bytesRead <= 0: break

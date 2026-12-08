@@ -14,12 +14,42 @@ proc runCase(host: string, port: Port, user, password, localCopy: string) {.asyn
   echo files
   doAssert files.anyIt(it.name == "LICENSE"), "LICENSE missing in /tmp: " & $files
   sftp.rmdir("/tmp/DIR1")
+  # A failed upload must not clobber the existing remote file: the
+  # source is opened before the destination is truncated.
+  await sftp.put("LICENSE", "/tmp/SENTINEL")
+  var putFailed = false
+  try:
+    await sftp.put("definitely-missing-file-ssh2-test.txt", "/tmp/SENTINEL")
+  except FileNotFoundException:
+    putFailed = true
+  doAssert putFailed, "put() of a missing file did not raise"
+  await sftp.get("/tmp/SENTINEL", localCopy & "-sentinel")
+  doAssert readFile("LICENSE") == readFile(localCopy & "-sentinel"),
+    "failed put() clobbered the remote file"
+  sftp.unlink("/tmp/SENTINEL")
   await sftp.get("/tmp/LICENSE", localCopy)
   doAssert readFile("LICENSE") == readFile(localCopy),
     "SFTP roundtrip mismatch"
   sftp.unlink("/tmp/LICENSE")
 
   sftp.close()
+
+proc runReadErrorCase(host: string, port: Port, user, password, localCopy: string) {.async.} =
+  ## The mock fails reads on /tmp/READ_ERROR: get() must raise instead
+  ## of reporting success with a partial file.
+  var client = newSSHClient()
+  defer: client.disconnect()
+  await client.connect(host, user, port, password = password)
+  var sftp = client.initSFTPClient()
+  defer: sftp.close()
+  await sftp.put("LICENSE", "/tmp/READ_ERROR")
+  var getFailed = false
+  try:
+    await sftp.get("/tmp/READ_ERROR", localCopy)
+  except SSHException:
+    getFailed = true
+  doAssert getFailed, "get() of an unreadable file reported success"
+  sftp.unlink("/tmp/READ_ERROR")
 
 proc runExternal() =
   waitFor runCase(
@@ -34,11 +64,12 @@ proc runMock() =
   try:
     mock = startMockServer()
   except MockServerUnavailable as e:
-    echo "SKIP test_sftp: ", e.msg
-    quit 0
+    handleMockUnavailable("test_sftp", e)
   try:
     waitFor runCase("127.0.0.1", mock.port, MockUser, MockPassword,
                     mock.root / "TEST")
+    waitFor runReadErrorCase("127.0.0.1", mock.port, MockUser, MockPassword,
+                             mock.root / "TEST-readerror")
   finally:
     stopMockServer(mock)
 

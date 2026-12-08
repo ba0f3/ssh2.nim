@@ -31,8 +31,7 @@ proc runMock() =
   try:
     mock = startMockServer()
   except MockServerUnavailable as e:
-    echo "SKIP test_issue20: ", e.msg
-    quit 0
+    handleMockUnavailable("test_issue20", e)
   try:
     pollMain runCase("127.0.0.1", mock.port, MockUser, MockPassword)
   finally:

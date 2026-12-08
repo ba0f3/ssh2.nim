@@ -77,6 +77,34 @@ async def handle_exec(stdin, stdout, stderr):
     stdout.channel.exit(code)
 
 
+class FaultInjectingSFTPServer(asyncssh.SFTPServer):
+    """SFTP server with a deterministic read-failure path for tests.
+
+    Opening /tmp/READ_ERROR succeeds, but any read on it fails, so
+    clients must surface a transfer error instead of silent EOF.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._fail_read_handles = set()
+
+    def open(self, path, pflags, attrs):
+        handle = super().open(path, pflags, attrs)
+        if path.endswith(b"READ_ERROR"):
+            try:
+                handle.fail_read = True
+            except (AttributeError, TypeError):
+                self._fail_read_handles.add(id(handle))
+        return handle
+
+    def read(self, file_obj, offset, size):
+        if getattr(file_obj, "fail_read", False) or \
+                id(file_obj) in self._fail_read_handles:
+            raise asyncssh.SFTPError(asyncssh.FX_FAILURE,
+                                     "injected read error")
+        return super().read(file_obj, offset, size)
+
+
 async def run_server(port, root, script_dir):
     key = asyncssh.generate_private_key("ssh-rsa")
     await asyncssh.create_server(
@@ -86,9 +114,25 @@ async def run_server(port, root, script_dir):
         port,
         server_host_keys=[key],
         session_factory=handle_exec,
-        sftp_factory=functools.partial(asyncssh.SFTPServer, chroot=root),
+        sftp_factory=functools.partial(FaultInjectingSFTPServer,
+                                       chroot=root),
         allow_scp=True,
     )
+
+
+async def amain(port, root, script_dir, ready_file):
+    await run_server(port, root, script_dir)
+    with open(ready_file, "w") as f:
+        f.write("ready\n")
+    print(
+        "mock sshd listening on 127.0.0.1:%d (root %s)" % (port, root),
+        file=sys.stderr,
+        flush=True,
+    )
+    # Serve until terminated. asyncio.run() (instead of a manually
+    # fetched event loop) works on every supported Python, including
+    # 3.14 where get_event_loop() with no running loop fails.
+    await asyncio.Event().wait()
 
 
 def main():
@@ -102,18 +146,9 @@ def main():
     # The tests use /tmp/... remote paths; make sure the parent exists
     # inside the mock root so mkdir/put work like on a real machine.
     os.makedirs(os.path.join(args.root, "tmp"), exist_ok=True)
-    loop = asyncio.get_event_loop()
-    loop.run_until_complete(
-        run_server(args.port, args.root,
-                   os.path.dirname(os.path.abspath(__file__))))
-    with open(args.ready_file, "w") as f:
-        f.write("ready\n")
-    print(
-        "mock sshd listening on 127.0.0.1:%d (root %s)" % (args.port, args.root),
-        file=sys.stderr,
-        flush=True,
-    )
-    loop.run_forever()
+    asyncio.run(amain(args.port, args.root,
+                      os.path.dirname(os.path.abspath(__file__)),
+                      args.ready_file))
 
 
 if __name__ == "__main__":

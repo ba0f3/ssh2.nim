@@ -5,6 +5,10 @@ type
   SSHClient* = ref object of RootObj
     socket*: AsyncSocket
     session*: Session
+    ownsLibRef*: bool
+      ## True while this client holds a libssh2 init() reference.
+      ## Cleared by the first disconnect(); makes repeat disconnects safe
+      ## without unbalancing libssh2's process-wide reference count.
 
   SCPClient* = object
     session*: Session

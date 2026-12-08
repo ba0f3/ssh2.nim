@@ -12,7 +12,30 @@
 import std/unittest
 import std/asyncdispatch
 import std/nativesockets
+import std/osproc
+import std/times
 import ssh2
+import mock_server
+
+suite "mock process cleanup (no server)":
+  test "terminate-before-drain returns promptly on a stuck child":
+    # Regression test: draining a live child's output blocks until EOF,
+    # so the child must be stopped before its output is read.
+    var python = ""
+    try:
+      python = findPython()
+    except MockServerUnavailable:
+      skip()
+    if python != "":
+      var p = startProcess(python,
+        args = @["-c", "import time; time.sleep(120)"],
+        options = {poUsePath})
+      let t0 = epochTime()
+      discard terminateAndDrain(p)
+      let dt = epochTime() - t0
+      check not p.running()
+      p.close()
+      check dt < 20.0
 
 suite "scp/sftp re-exports":
   test "asyncdispatch works alongside ssh2":
@@ -38,15 +61,30 @@ suite "client lifecycle (no server)":
   test "newSSHClient initializes and disconnect is safe":
     let client = newSSHClient()
     check client != nil
+    check client.ownsLibRef
     client.disconnect()
-    # disconnect must be idempotent and nil-safe
+    check not client.ownsLibRef
+    # disconnect must be idempotent and nil-safe, and must not release
+    # the libssh2 reference twice
     client.disconnect()
+    check not client.ownsLibRef
 
   test "disconnect on fresh client does not crash":
     var client = newSSHClient()
     client.disconnect()
     check client.session == nil
     check client.socket == nil
+    check not client.ownsLibRef
+
+  test "two clients hold independent libssh2 references":
+    let a = newSSHClient()
+    let b = newSSHClient()
+    check a.ownsLibRef and b.ownsLibRef
+    a.disconnect()
+    check not a.ownsLibRef
+    check b.ownsLibRef
+    b.disconnect()
+    check not b.ownsLibRef
 
   test "initSCPClient wires session and socket through":
     let client = newSSHClient()

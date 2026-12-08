@@ -26,8 +26,7 @@ proc runMock() =
   try:
     mock = startMockServer()
   except MockServerUnavailable as e:
-    echo "SKIP test_scp: ", e.msg
-    quit 0
+    handleMockUnavailable("test_scp", e)
   try:
     waitFor runCase("127.0.0.1", mock.port, MockUser, MockPassword,
                     mock.root / "TEST")

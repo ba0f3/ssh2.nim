@@ -38,7 +38,15 @@ proc testKeyPath*(): string =
   result = currentSourcePath().parentDir() / "mock_sshd" / "testkey"
 
 proc findPython*(): string =
-  # `python3` on Unix, usually plain `python` on Windows.
+  # SSH2_TEST_PYTHON overrides discovery (needed on machines where
+  # neither python3 nor python is on PATH, e.g. some Linux setups).
+  # Otherwise `python3` on Unix, usually plain `python` on Windows.
+  let override = getEnv("SSH2_TEST_PYTHON", "")
+  if override.len != 0:
+    if fileExists(override) or findExe(override) != "":
+      return override
+    raise newException(MockServerUnavailable,
+      "SSH2_TEST_PYTHON points nowhere: " & override)
   for name in ["python3", "python"]:
     result = findExe(name)
     if result.len != 0:
@@ -71,25 +79,42 @@ proc findOpenPort*(preferred = MockDefaultPort): Port =
   raise newException(MockServerUnavailable,
     "no free port in range " & $preferred & ".." & $MockMaxPort)
 
-proc readLogTail(p: Process, maxLen = 2000): string =
+proc terminateAndDrain*(p: Process, logMaxLen = 2000): string =
+  ## Best-effort terminate, then drain buffered output.
+  ##
+  ## The output stream is only read once the child has exited: reading it
+  ## while the child is alive blocks until EOF, which hangs the caller
+  ## forever if the child never exits on its own.
+  if p == nil:
+    return ""
   try:
-    let s = p.outputStream().readAll()
-    if s.len > maxLen:
-      result = "...[truncated]..." & s[^maxLen .. ^1]
-    else:
-      result = s
+    if p.running():
+      p.terminate()
+      discard p.waitForExit(5000)
+    if p.running():
+      try:
+        p.kill()
+      except CatchableError:
+        discard
+      discard p.waitForExit(5000)
   except CatchableError:
-    result = ""
+    discard
+  if not p.running():
+    try:
+      let s = p.outputStream().readAll()
+      if s.len > logMaxLen:
+        result = "...[truncated]..." & s[^logMaxLen .. ^1]
+      else:
+        result = s
+    except CatchableError:
+      discard
+  else:
+    result = "<mock server would not terminate>"
 
 proc stopMockServer*(mock: MockServer) =
   ## Terminates the mock server and removes its temp root.
   if mock.process != nil:
-    try:
-      if mock.process.running():
-        mock.process.terminate()
-        discard mock.process.waitForExit(5000)
-    except CatchableError:
-      discard
+    discard terminateAndDrain(mock.process)
     try:
       mock.process.close()
     except CatchableError:
@@ -123,13 +148,23 @@ proc startMockServer*(preferredPort = MockDefaultPort): MockServer =
   var waited = 0
   while not fileExists(readyFile):
     if not p.running():
-      let log = readLogTail(p)
-      stopMockServer(result)
+      let log = terminateAndDrain(p)
+      try: p.close()
+      except CatchableError: discard
+      if dirExists(root):
+        try: removeDir(root)
+        except CatchableError: discard
       raise newException(MockServerUnavailable,
         "mock sshd exited early (port " & $int(port) & "): " & log)
     if waited >= timeoutMs:
-      let log = readLogTail(p)
-      stopMockServer(result)
+      # Stop the child BEFORE draining: reading a live child's output
+      # blocks until EOF and would hang here forever.
+      let log = terminateAndDrain(p)
+      try: p.close()
+      except CatchableError: discard
+      if dirExists(root):
+        try: removeDir(root)
+        except CatchableError: discard
       raise newException(MockServerUnavailable,
         "mock sshd did not become ready in 30s (port " & $int(port) & "): " & log)
     sleep(100)
@@ -138,3 +173,12 @@ proc startMockServer*(preferredPort = MockDefaultPort): MockServer =
 proc useExternalSsh*(): bool =
   ## True when tests should target an external sshd instead of the mock.
   return getEnv("SSH2_TEST_INTEGRATION", "") == "1"
+
+proc handleMockUnavailable*(testName: string, e: ref MockServerUnavailable) =
+  ## Report a mock startup failure: skip gracefully by default, but fail
+  ## when SSH2_TEST_REQUIRE_MOCK=1 so CI cannot silently skip the
+  ## integration tests.
+  if getEnv("SSH2_TEST_REQUIRE_MOCK", "") == "1":
+    raise e
+  echo "SKIP " & testName & ": " & e.msg
+  quit 0

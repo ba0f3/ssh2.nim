@@ -5,3 +5,13 @@ jobs:
     uses: nimbase/setup-nim-action/.github/workflows/test.yml@main
     with:
       nim-version: stable
+      pre-install-command: |
+        case "$RUNNER_OS" in
+          Linux) sudo apt-get update && sudo apt-get install -y libssh2-1-dev ;;
+          macOS) brew install libssh2 || true ;;
+          Windows) vcpkg install libssh2:x64-windows && echo "$VCPKG_INSTALLATION_ROOT/installed/x64-windows/bin" >> "$GITHUB_PATH" ;;
+        esac
+      pre-test-command: |
+        if command -v python3 >/dev/null; then PY=python3; else PY=python; fi
+        "$PY" -m pip install -r tests/mock_sshd/requirements.txt
+        echo "SSH2_TEST_REQUIRE_MOCK=1" >> "$GITHUB_ENV"

@@ -151,6 +151,10 @@ SSH2_TEST_INTEGRATION=1 nimble test
 
 `SSH2_TEST_HOST`, `SSH2_TEST_PORT`, `SSH2_TEST_USER`,
 `SSH2_TEST_PASSWORD` and `SSH2_TEST_PKEY` override the external target.
+`SSH2_TEST_PYTHON` overrides Python discovery for the mock, and
+`SSH2_TEST_REQUIRE_MOCK=1` turns a mock startup failure into a test
+failure instead of a skip (used by CI so the integration tests cannot
+silently skip).
 
 Note: RSA private keys in OpenSSH format currently crash libssh2 1.11.x
 during key loading (heap corruption inside its OpenSSL PEM path), so the

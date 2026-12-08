@@ -92,6 +92,12 @@ proc put*(client: SFTPClient, localPath, remotePath: string) {.async.} =
   if not localPath.fileExists():
     raise newException(FileNotFoundException, &"{localPath}: No such file or directory")
 
+  # Open the source before the destination: opening the remote file with
+  # TRUNC first would erase an existing remote file if the source then
+  # turns out to be unreadable.
+  f = open(localPath, fmRead)
+  defer: f.close()
+
   # NB: libssh2's sftp_open wrapper drops flags/mode (it always sends
   # 0, 0), so call sftp_open_ex directly.
   const openFlags = LIBSSH2_FXF_WRITE or LIBSSH2_FXF_CREAT or LIBSSH2_FXF_TRUNC
@@ -107,8 +113,6 @@ proc put*(client: SFTPClient, localPath, remotePath: string) {.async.} =
       raise newException(SSHException, &"sftp: {remotePath}: {errmsg}")
     else:
       discard waitsocket(client.session, client.socket)
-  f = open(localPath, fmRead)
-  defer: f.close()
   while true:
     bytesRead = f.readBuffer(addr buffer, buffer.len)
     if bytesRead <= 0: break
@@ -183,10 +187,13 @@ proc get*(client: SFTPClient, remotePath, localPath: string) {.async.} =
       if bytesWrite != rc:
         raise newException(SSHException, &"sftp: fail to write data: {bytesWrite} wrote, {rc} expected")
       inc(bytesRead, rc)
+    elif rc == 0:
+      break # clean EOF: the only success path out of the loop
     elif rc == LIBSSH2_ERROR_EAGAIN:
       discard waitsocket(client.session, client.socket)
     else:
-      break
+      let errmsg = client.session.getLastErrorMessage()
+      raise newException(SSHException, &"sftp: error reading {remotePath}: {errmsg} ({rc})")
   discard handle.sftp_close()
 
 proc mkdir*(client: SFTPClient, path: string, mode: uint64 = 0) =
@@ -266,8 +273,11 @@ iterator items*(client: SFTPClient, path: string): tuple[name: string, attribute
       discard waitsocket(client.session, client.socket)
     if rc > 0:
       yield ($cast[cstring](addr name[0]), attrs)
+    elif rc == 0:
+      break # clean end of directory
     else:
-      break
+      let errmsg = client.session.getLastErrorMessage()
+      raise newException(SSHException, &"sftp: error listing {path}: {errmsg} ({rc})")
   discard handle.sftp_close()
 
 proc dir*(client: SFTPClient, path: string): Future[seq[tuple[name: string, attributes: SftpAttributes]]] {.async.} =

@@ -72,6 +72,7 @@ proc newSSHClient*(): SSHClient =
   if init(0) != 0:
     raise newException(SSHException, "libssh2 initialization failed")
   result = new SSHClient
+  result.ownsLibRef = true
 
 proc disconnect*(ssh: SSHClient) =
   ## Cleanly disconnects the SSH session and frees resources.
@@ -95,7 +96,11 @@ proc disconnect*(ssh: SSHClient) =
     except CatchableError:
       discard
     ssh.socket = nil
-  libssh2.exit()
+  # Release this client's libssh2 reference exactly once; a second
+  # disconnect() must not decrement the process-wide count again.
+  if ssh.ownsLibRef:
+    libssh2.exit()
+    ssh.ownsLibRef = false
 
 proc connect*(s: SSHClient, hostname: string, username: string, port = Port(22), password = "", privKey = "", pubKey = "", useAgent = false) {.async.} =
   ## Establishes an SSH connection to a remote host with the specified authentication method.
