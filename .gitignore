@@ -7,6 +7,7 @@ tests/test_exec_pkey
 tests/test_issue20
 tests/test_scp
 tests/test_sftp
+tests/test_stress
 tests/test_offline
 tests/nimcache/
 TEST

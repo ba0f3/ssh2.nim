@@ -12,12 +12,26 @@
 import std/unittest
 import std/asyncdispatch
 import std/nativesockets
+import std/os
 import std/osproc
+import std/random
 import std/times
 import ssh2
 import mock_server
 
-suite "mock process cleanup (no server)":
+suite "mock helper (no server)":
+  test "handleMockUnavailable raises in strict mode":
+    putEnv("SSH2_TEST_REQUIRE_MOCK", "1")
+    var raised = false
+    try:
+      handleMockUnavailable("test_x",
+        newException(MockServerUnavailable, "boom"))
+    except MockServerUnavailable:
+      raised = true
+    finally:
+      delEnv("SSH2_TEST_REQUIRE_MOCK")
+    check raised
+
   test "terminate-before-drain returns promptly on a stuck child":
     # Regression test: draining a live child's output blocks until EOF,
     # so the child must be stopped before its output is read.
@@ -85,6 +99,18 @@ suite "client lifecycle (no server)":
     check b.ownsLibRef
     b.disconnect()
     check not b.ownsLibRef
+
+  test "randomized repeat disconnects stay balanced":
+    var clients: seq[SSHClient] = @[]
+    for _ in 0 ..< 6:
+      clients.add(newSSHClient())
+    var rng = initRand(0x5EED)
+    for _ in 0 ..< 200:
+      clients[rng.rand(clients.len - 1)].disconnect()
+    for c in clients:
+      check not c.ownsLibRef
+      check c.session == nil
+      check c.socket == nil
 
   test "initSCPClient wires session and socket through":
     let client = newSSHClient()
