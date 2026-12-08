@@ -9,7 +9,13 @@ jobs:
         case "$RUNNER_OS" in
           Linux) sudo apt-get update && sudo apt-get install -y libssh2-1-dev ;;
           macOS) brew install libssh2 || true ;;
-          Windows) vcpkg install libssh2:x64-windows && echo "$VCPKG_INSTALLATION_ROOT/installed/x64-windows/bin" >> "$GITHUB_PATH" ;;
+          Windows)
+            # Prebuilt binaries via msys2 (seconds): vcpkg would build
+            # OpenSSL/libssh2 from source (~30 min). The Nim wrapper loads
+            # libssh2.dll at runtime, so the DLLs just need to be on PATH.
+            C:/msys64/usr/bin/pacman -Sy --noconfirm --needed mingw-w64-x86_64-libssh2
+            cp C:/msys64/mingw64/bin/libssh2-1.dll C:/msys64/mingw64/bin/libssh2.dll
+            echo "C:/msys64/mingw64/bin" >> "$GITHUB_PATH" ;;
         esac
       pre-test-command: |
         if command -v python3 >/dev/null; then PY=python3; else PY=python; fi
