@@ -72,15 +72,16 @@ proc uploadFile*(scp: SCPClient, localPath, remotePath: string) {.async.} =
     if channel != nil: break
     elif scp.session.session_last_errno() != LIBSSH2_ERROR_EAGAIN:
       let errmsg = scp.session.getLastErrorMessage()
-      discard channel.channel_free()
       raise newException(SSHException, &"scp: {remotePath}: {errmsg}")
+    else:
+      discard waitsocket(scp.session, scp.socket)
   f = open(localPath, fmRead)
   defer: f.close()
   while true:
     bytesRead = f.readBuffer(addr buffer, buffer.len)
     if bytesRead <= 0: break
     while true:
-      bytesWrite = channel.channel_write(addr buffer, bytesRead)
+      bytesWrite = channel.channel_write(cast[cstring](addr buffer[0]), bytesRead)
       if bytesWrite == LIBSSH2_ERROR_EAGAIN:
         discard waitsocket(scp.session, scp.socket)
       else:
@@ -88,9 +89,9 @@ proc uploadFile*(scp: SCPClient, localPath, remotePath: string) {.async.} =
     if bytesWrite != bytesRead:
       raise newException(SSHException, &"scp: fail to write data: {bytesWrite} wrote, {bytesRead} expected")
 
-  wait(channel.channel_send_eof())
-  wait(channel.channel_wait_eof())
-  wait(channel.channel_wait_closed())
+  wait(scp.session, scp.socket, channel.channel_send_eof())
+  wait(scp.session, scp.socket, channel.channel_wait_eof())
+  wait(scp.session, scp.socket, channel.channel_wait_closed())
   discard channel.channel_free()
 
 proc downloadFile*(scp: SCPClient, remotePath, localPath: string) {.async.} =
@@ -116,8 +117,9 @@ proc downloadFile*(scp: SCPClient, remotePath, localPath: string) {.async.} =
       break
     elif scp.session.session_last_errno() != LIBSSH2_ERROR_EAGAIN:
       let errmsg = scp.session.getLastErrorMessage()
-      discard channel.channel_free()
       raise newException(SSHException, &"scp: {remotePath}: {errmsg}")
+    else:
+      discard waitsocket(scp.session, scp.socket)
 
   f = open(localPath, fmWrite)
   defer: f.close()

@@ -125,7 +125,19 @@ echo "IO error: ", e.msg
 
 ## Development
 
-To run tests, you can use a Docker instance with sshd installed:
+`nimble test` runs the full suite without any external server: each
+integration test starts a mock SSH server (Python 3 + asyncssh) on
+127.0.0.1:2223, runs against it, and stops it again. Install the mock
+dependency once with:
+
+```bash
+pip install -r tests/mock_sshd/requirements.txt
+```
+
+If Python/asyncssh is unavailable, the integration tests skip gracefully
+and only the offline unit tests run.
+
+To run the integration tests against a real sshd instead (e.g. in Docker):
 
 ```bash
 # Host: 127.0.0.1
@@ -134,7 +146,15 @@ To run tests, you can use a Docker instance with sshd installed:
 # Password: root
 
 docker run -d --name test_sshd -p 2222:22 rastasheep/ubuntu-sshd:16.04
+SSH2_TEST_INTEGRATION=1 nimble test
 ```
+
+`SSH2_TEST_HOST`, `SSH2_TEST_PORT`, `SSH2_TEST_USER`,
+`SSH2_TEST_PASSWORD` and `SSH2_TEST_PKEY` override the external target.
+
+Note: RSA private keys in OpenSSH format currently crash libssh2 1.11.x
+during key loading (heap corruption inside its OpenSSL PEM path), so the
+mock key-auth fixture uses an Ed25519 key.
 
 ## Contributing
 

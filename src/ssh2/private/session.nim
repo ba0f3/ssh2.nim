@@ -38,7 +38,11 @@ proc authPublicKey*(session: Session; username, privKey: string, pubKey = "", pa
     pubKey = expandTilde(pubKey)
 
   while true:
-    let rc = session.userauth_publickey_from_file(username, pubKey.cstring, privKey.cstring, passphrase)
+    # libssh2 derives the public key from the private key when passed
+    # NULL; an empty string would be treated as a (bogus) file path.
+    let pubKeyArg: cstring =
+      if pubKey.len > 0: pubKey.cstring else: nil
+    let rc = session.userauth_publickey_from_file(username, pubKeyArg, privKey.cstring, passphrase)
     if rc == LIBSSH2_ERROR_EAGAIN:
       discard
     elif rc < 0:

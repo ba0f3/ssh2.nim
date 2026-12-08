@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Mock SSH server for ssh2.nim integration tests.
+
+Speaks just enough of the SSH protocol (via asyncssh) for the test
+suite: password auth, a few canned exec commands, the SCP protocol
+used by libssh2's scp_send/scp_recv, and SFTP.
+
+SCP and SFTP are asyncssh's own implementations, rooted at --root, so
+the mock never touches the real filesystem outside the given root.
+
+Usage:
+    python3 server.py --port 2223 --root /tmp/ssh2test-xxx --ready-file /tmp/ssh2test-xxx/ready
+"""
+
+import argparse
+import asyncio
+import datetime
+import functools
+import os
+import sys
+
+import asyncssh
+
+USERNAME = "nim"
+PASSWORD = "secret"
+
+
+def load_authorized_key(script_dir):
+    """Public key blob (without comment) backing key-auth tests."""
+    with open(os.path.join(script_dir, "testkey.pub")) as f:
+        parts = f.read().split()
+    return " ".join(parts[:2])
+
+
+class MockServer(asyncssh.SSHServer):
+    def __init__(self, authorized_key):
+        self._authorized_key = authorized_key
+
+    def password_auth_supported(self):
+        return True
+
+    # Only the fixed test credentials are accepted.
+    def validate_password(self, username, password):
+        return username == USERNAME and password == PASSWORD
+
+    def public_key_auth_supported(self):
+        return True
+
+    def validate_public_key(self, username, key):
+        if username != USERNAME:
+            return False
+        offered = key.export_public_key().decode()
+        return " ".join(offered.split()[:2]) == self._authorized_key
+
+
+def exec_output(cmd):
+    if cmd == "uptime":
+        return " 12:00:00 up 1 day,  1 user,  load average: 0.00\n", 0
+    if cmd.startswith("echo "):
+        return cmd[len("echo "):] + "\n", 0
+    if cmd.startswith("exit "):
+        try:
+            return "", int(cmd[len("exit "):].strip())
+        except ValueError:
+            return "mock: bad exit code\n", 1
+    if cmd.startswith("date"):
+        return datetime.datetime.now().strftime("%H:%M:%S.%f") + "\n", 0
+    return "mock: unknown command: %s\n" % cmd, 127
+
+
+async def handle_exec(stdin, stdout, stderr):
+    """Stream-session handler for non-SCP exec commands."""
+    cmd = stdin.channel.get_command() or ""
+    out, code = exec_output(cmd)
+    if out:
+        stdout.write(out)
+    stdout.channel.exit(code)
+
+
+async def run_server(port, root, script_dir):
+    key = asyncssh.generate_private_key("ssh-rsa")
+    await asyncssh.create_server(
+        functools.partial(
+            MockServer, load_authorized_key(script_dir)),
+        "127.0.0.1",
+        port,
+        server_host_keys=[key],
+        session_factory=handle_exec,
+        sftp_factory=functools.partial(asyncssh.SFTPServer, chroot=root),
+        allow_scp=True,
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=2223)
+    parser.add_argument("--root", required=True)
+    parser.add_argument("--ready-file", required=True)
+    args = parser.parse_args()
+
+    os.makedirs(args.root, exist_ok=True)
+    # The tests use /tmp/... remote paths; make sure the parent exists
+    # inside the mock root so mkdir/put work like on a real machine.
+    os.makedirs(os.path.join(args.root, "tmp"), exist_ok=True)
+    loop = asyncio.get_event_loop()
+    loop.run_until_complete(
+        run_server(args.port, args.root,
+                   os.path.dirname(os.path.abspath(__file__))))
+    with open(args.ready_file, "w") as f:
+        f.write("ready\n")
+    print(
+        "mock sshd listening on 127.0.0.1:%d (root %s)" % (args.port, args.root),
+        file=sys.stderr,
+        flush=True,
+    )
+    loop.run_forever()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,3 +1,14 @@
 nimcache/
 nimblecache/
 htmldocs/
+# compiled test binaries (nimble test builds these next to the sources)
+tests/test_exec
+tests/test_exec_pkey
+tests/test_issue20
+tests/test_scp
+tests/test_sftp
+tests/test_offline
+tests/nimcache/
+TEST
+# mock SSH server bytecode caches
+tests/mock_sshd/__pycache__/

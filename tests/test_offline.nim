@@ -1,0 +1,92 @@
+## Offline unit tests for ssh2.
+##
+## These tests run without a live SSH server (`nimble test` must pass
+## on a bare checkout). Live integration tests (test_exec, test_scp,
+## test_sftp, ...) are gated behind SSH2_TEST_INTEGRATION=1 and skip
+## gracefully when the variable is not set.
+##
+## NOTE: this file uses `import ssh2` for all ssh2 symbols (client,
+## `initSCPClient`, `SFTPClient`, `SftpAttributes`, exceptions) plus
+## `asyncdispatch` for `{.async.}`, `Future`, `waitFor` and `Port`.
+
+import std/unittest
+import std/asyncdispatch
+import std/nativesockets
+import ssh2
+
+suite "scp/sftp re-exports":
+  test "asyncdispatch works alongside ssh2":
+    # Future, waitFor, Port and the async pragma come from the re-export.
+    proc helper(): Future[int] {.async.} =
+      return 42
+    check waitFor(helper()) == 42
+    check Port(22) == Port(22)
+
+  test "scp/sftp constructors resolve via ssh2":
+    let client = newSSHClient()
+    defer: client.disconnect()
+    let scp = client.initSCPClient()
+    check scp.session == client.session
+    var sftp = SFTPClient(session: client.session, socket: client.socket)
+    sftp.close()
+
+  test "libssh2 types resolve via ssh2's sftp re-export":
+    var attrs: SftpAttributes
+    check attrs.filesize == 0
+
+suite "client lifecycle (no server)":
+  test "newSSHClient initializes and disconnect is safe":
+    let client = newSSHClient()
+    check client != nil
+    client.disconnect()
+    # disconnect must be idempotent and nil-safe
+    client.disconnect()
+
+  test "disconnect on fresh client does not crash":
+    var client = newSSHClient()
+    client.disconnect()
+    check client.session == nil
+    check client.socket == nil
+
+  test "initSCPClient wires session and socket through":
+    let client = newSSHClient()
+    defer: client.disconnect()
+    let scp = client.initSCPClient()
+    check scp.session == client.session
+    check scp.socket == client.socket
+
+suite "exception hierarchy":
+  test "auth and file-not-found errors are SSHExceptions (IOError)":
+    check AuthenticationException is SSHException
+    check FileNotFoundException is SSHException
+    check SSHException is IOError
+
+  test "raising AuthenticationException can be caught as SSHException":
+    expect SSHException:
+      raise newException(AuthenticationException, "bad creds")
+
+  test "raising FileNotFoundException can be caught as SSHException":
+    expect SSHException:
+      raise newException(FileNotFoundException, "no such file")
+
+suite "offline failure paths (no server)":
+  test "SCP upload of missing local file raises FileNotFoundException":
+    let client = newSSHClient()
+    defer: client.disconnect()
+    let scp = client.initSCPClient()
+    expect FileNotFoundException:
+      waitFor scp.uploadFile(
+        "definitely-missing-file-ssh2-test.txt", "/tmp/should-not-exist")
+
+  test "SFTP put of missing local file raises FileNotFoundException":
+    let client = newSSHClient()
+    defer: client.disconnect()
+    var sftp = SFTPClient(session: client.session, socket: client.socket)
+    expect FileNotFoundException:
+      waitFor sftp.put(
+        "definitely-missing-file-ssh2-test.txt", "/tmp/should-not-exist")
+
+  test "SFTP close on empty client is safe":
+    var sftp = SFTPClient()
+    sftp.close()
+    check sftp.sftp_session == nil

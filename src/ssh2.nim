@@ -23,11 +23,23 @@
 ##     echo "Output: ", stdout
 ##     if stderr.len > 0:
 ##       echo "Errors: ", stderr
+##
+##     # SCP file transfer (no extra import needed)
+##     let scp = client.initSCPClient()
+##     await scp.uploadFile("local.txt", "/remote/path/file.txt")
+##
+##     # SFTP operations (no extra import needed)
+##     var sftp = client.initSFTPClient()
+##     defer: sftp.close()
+##     sftp.mkdir("/remote/new_dir")
 ##   finally:
 ##     client.disconnect()
 ##
 ## waitFor main()
 ## ```
+##
+## The `scp` and `sftp` submodules are re-exported, so no extra imports
+## are needed for file transfers.
 ##
 ## Authentication
 ## --------------
@@ -42,12 +54,14 @@
 ## * SSHException: General SSH errors
 ## * AuthenticationException: Authentication-related errors
 
-import asyncdispatch, asyncnet, strformat
-from libssh2 import init, free, exit
+import asyncdispatch, asyncnet, nativesockets, strformat
+import libssh2
 import ssh2/private/[agent, channel, types, session]
-export SSHException, AuthenticationException
+import ssh2/[scp, sftp]
 
 export agent, channel, types, session
+export scp, sftp
+export SSHException, AuthenticationException
 
 proc newSSHClient*(): SSHClient =
   ## Creates a new SSH client and initializes the underlying libssh2 library.
@@ -68,11 +82,19 @@ proc disconnect*(ssh: SSHClient) =
   ## let client = newSSHClient()
   ## defer: client.disconnect()
   ## ```
+  ## Safe to call on a fresh or already-disconnected client.
+  if ssh == nil:
+    return
   if ssh.session != nil:
     ssh.session.close_session()
     ssh.session = nil
 
-  ssh.socket.close()
+  if ssh.socket != nil:
+    try:
+      ssh.socket.close()
+    except CatchableError:
+      discard
+    ssh.socket = nil
   libssh2.exit()
 
 proc connect*(s: SSHClient, hostname: string, username: string, port = Port(22), password = "", privKey = "", pubKey = "", useAgent = false) {.async.} =
@@ -96,7 +118,7 @@ proc connect*(s: SSHClient, hostname: string, username: string, port = Port(22),
   ##   SSHException: On connection or handshake failure
   ##   AuthenticationException: On authentication failure
   s.socket = newAsyncSocket()
-  s.socket.setSockOpt(OptNoDelay, true, level = 6)
+  s.socket.setSockOpt(OptNoDelay, true, level = IPPROTO_TCP.cint)
   await s.socket.connect(hostname, port)
   s.session = initSession()
   s.session.setBlocking(false)
@@ -104,13 +126,23 @@ proc connect*(s: SSHClient, hostname: string, username: string, port = Port(22),
 
   if useAgent:
     let agent = initAgent(s.session)
-    agent.connect()
-    agent.listIdentities()
+    try:
+      agent.connect()
+      agent.listIdentities()
 
-    for identity in agent.identities:
-      if agent.authenticate(identity, username):
-        break
-    agent.close_agent()
+      var authenticated = false
+      for identity in agent.identities:
+        try:
+          if agent.authenticate(identity, username):
+            authenticated = true
+            break
+        except AuthenticationException:
+          continue
+      if not authenticated:
+        raise newException(AuthenticationException,
+          &"Authentication with username {username} via ssh-agent failed!")
+    finally:
+      agent.close_agent()
   else:
     if privKey.len != 0:
       discard s.session.authPublicKey(username, privKey, pubKey, password)
