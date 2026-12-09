@@ -4,7 +4,7 @@ jobs:
   test:
     uses: nimbase/setup-nim-action/.github/workflows/test.yml@main
     with:
-      nim-version: stable
+      os: '[{"os":"ubuntu-latest"},{"os":"macos-15-intel"},{"os":"windows-latest"}]'
       pre-install-command: |
         case "$RUNNER_OS" in
           Linux) sudo apt-get update && sudo apt-get install -y libssh2-1-dev ;;
