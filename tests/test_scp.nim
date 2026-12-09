@@ -12,6 +12,24 @@ proc runCase(host: string, port: Port, user, password, localCopy: string) {.asyn
   await scp.downloadFile("/tmp/LICENSE", localCopy)
   doAssert readFile("LICENSE") == readFile(localCopy),
     "SCP roundtrip mismatch"
+  # Filenames with spaces must survive literally (shell quoting).
+  await scp.uploadFile("LICENSE", "/tmp/space name.txt")
+  await scp.downloadFile("/tmp/space name.txt", localCopy & "-space")
+  doAssert readFile("LICENSE") == readFile(localCopy & "-space"),
+    "SCP space roundtrip mismatch"
+  # Failed transfers must release the channel and not wedge the
+  # session: repeat failures, then prove a good transfer still works.
+  for i in 0 ..< 3:
+    var failed = false
+    try:
+      await scp.downloadFile("/tmp/definitely-missing.txt",
+                             localCopy & "-missing")
+    except SSHException:
+      failed = true
+    doAssert failed, "download of missing file did not raise"
+  await scp.downloadFile("/tmp/LICENSE", localCopy & "-after-failures")
+  doAssert readFile("LICENSE") == readFile(localCopy & "-after-failures"),
+    "SCP mismatch after repeated failures"
 
 proc runExternal() =
   waitFor runCase(

@@ -43,12 +43,20 @@ proc runReadErrorCase(host: string, port: Port, user, password, localCopy: strin
   var sftp = client.initSFTPClient()
   defer: sftp.close()
   await sftp.put("LICENSE", "/tmp/READ_ERROR")
-  var getFailed = false
-  try:
-    await sftp.get("/tmp/READ_ERROR", localCopy)
-  except SSHException:
-    getFailed = true
-  doAssert getFailed, "get() of an unreadable file reported success"
+  # Repeated failures must release the handle every time: a good
+  # transfer on the same client still works afterwards.
+  for i in 0 ..< 3:
+    var getFailed = false
+    try:
+      await sftp.get("/tmp/READ_ERROR", localCopy)
+    except SSHException:
+      getFailed = true
+    doAssert getFailed, "get() of an unreadable file reported success"
+  await sftp.put("LICENSE", "/tmp/READ_OK")
+  await sftp.get("/tmp/READ_OK", localCopy & "-after-failures")
+  doAssert readFile("LICENSE") == readFile(localCopy & "-after-failures"),
+    "SFTP mismatch after repeated failures"
+  sftp.unlink("/tmp/READ_OK")
   sftp.unlink("/tmp/READ_ERROR")
 
 proc runExternal() =

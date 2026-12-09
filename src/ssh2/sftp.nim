@@ -41,9 +41,25 @@
 ##
 
 import asyncdispatch, strformat, os
+import asyncnet
 import libssh2, private/[types, utils, session]
 
 export SftpAttributes
+
+proc closeHandle(handle: SftpHandle, session: Session, socket: AsyncSocket) =
+  ## Best-effort SFTP handle close for all exit paths. Never raises.
+  if handle == nil:
+    return
+  try:
+    var guard = 0
+    while guard < 50:
+      let rc = handle.sftp_close()
+      if rc != LIBSSH2_ERROR_EAGAIN:
+        break
+      discard waitsocket(session, socket)
+      inc guard
+  except CatchableError:
+    discard
 
 proc initSFTPClient*(ssh: SSHClient): SFTPClient =
   ## Creates a new SFTP client from an existing SSH connection.
@@ -83,7 +99,7 @@ proc close*(client: var SFTPClient) =
 
 proc put*(client: SFTPClient, localPath, remotePath: string) {.async.} =
   var
-    handle: SftpHandle
+    handle: SftpHandle = nil
     buffer: array[1024, char]
     bytesRead: int
     bytesWrite: cint
@@ -103,32 +119,34 @@ proc put*(client: SFTPClient, localPath, remotePath: string) {.async.} =
   const openFlags = LIBSSH2_FXF_WRITE or LIBSSH2_FXF_CREAT or LIBSSH2_FXF_TRUNC
   const openMode = LIBSSH2_SFTP_S_IRUSR or LIBSSH2_SFTP_S_IWUSR or
     LIBSSH2_SFTP_S_IRGRP or LIBSSH2_SFTP_S_IROTH
-  while true:
-    handle = client.sftp_session.sftp_open_ex(
-      remotePath, remotePath.len.uint, openFlags, openMode,
-      LIBSSH2_SFTP_OPENFILE)
-    if handle != nil: break
-    elif client.session.session_last_errno() != LIBSSH2_ERROR_EAGAIN:
-      let errmsg = client.session.getLastErrorMessage()
-      raise newException(SSHException, &"sftp: {remotePath}: {errmsg}")
-    else:
-      discard waitsocket(client.session, client.socket)
-  while true:
-    bytesRead = f.readBuffer(addr buffer, buffer.len)
-    if bytesRead <= 0: break
-    # sftp_write may write fewer bytes than requested, so advance
-    # through the buffer until it is drained.
-    var offset = 0
-    while offset < bytesRead:
-      bytesWrite = handle.sftp_write(addr buffer[offset], bytesRead - offset)
-      if bytesWrite == LIBSSH2_ERROR_EAGAIN or bytesWrite == 0:
-        discard waitsocket(client.session, client.socket)
-      elif bytesWrite < 0:
-        raise newException(SSHException,
-          &"sftp: fail to write data: error {bytesWrite} after {offset} of {bytesRead} bytes")
+  try:
+    while true:
+      handle = client.sftp_session.sftp_open_ex(
+        remotePath, remotePath.len.uint, openFlags, openMode,
+        LIBSSH2_SFTP_OPENFILE)
+      if handle != nil: break
+      elif client.session.session_last_errno() != LIBSSH2_ERROR_EAGAIN:
+        let errmsg = client.session.getLastErrorMessage()
+        raise newException(SSHException, &"sftp: {remotePath}: {errmsg}")
       else:
-        inc(offset, bytesWrite)
-  discard handle.sftp_close()
+        discard waitsocket(client.session, client.socket)
+    while true:
+      bytesRead = f.readBuffer(addr buffer, buffer.len)
+      if bytesRead <= 0: break
+      # sftp_write may write fewer bytes than requested, so advance
+      # through the buffer until it is drained.
+      var offset = 0
+      while offset < bytesRead:
+        bytesWrite = handle.sftp_write(addr buffer[offset], bytesRead - offset)
+        if bytesWrite == LIBSSH2_ERROR_EAGAIN or bytesWrite == 0:
+          discard waitsocket(client.session, client.socket)
+        elif bytesWrite < 0:
+          raise newException(SSHException,
+            &"sftp: fail to write data: error {bytesWrite} after {offset} of {bytesRead} bytes")
+        else:
+          inc(offset, bytesWrite)
+  finally:
+    closeHandle(handle, client.session, client.socket)
 
 proc get*(client: SFTPClient, remotePath, localPath: string) {.async.} =
   ## Downloads a file from the remote server to the local system using SFTP.
@@ -164,41 +182,45 @@ proc get*(client: SFTPClient, remotePath, localPath: string) {.async.} =
   ## to prevent blocking the main thread.
   const blockSize = 1024
   var
-    handle: SftpHandle
+    handle: SftpHandle = nil
     buffer: array[blockSize, char]
     bytesRead: int
     f: File
   # NB: see put(): libssh2's sftp_open wrapper drops flags, so call
   # sftp_open_ex directly.
-  while true:
-    handle = client.sftp_session.sftp_open_ex(
-      remotePath, remotePath.len.uint, LIBSSH2_FXF_READ, 0,
-      LIBSSH2_SFTP_OPENFILE)
-    if handle != nil: break
-    elif client.session.session_last_errno() == LIBSSH2_ERROR_EAGAIN:
-      discard waitsocket(client.session, client.socket)
-    else:
-      let errmsg = client.session.getLastErrorMessage()
-      raise newException(SSHException, &"sftp: {remotePath}: {errmsg}")
+  try:
+    while true:
+      handle = client.sftp_session.sftp_open_ex(
+        remotePath, remotePath.len.uint, LIBSSH2_FXF_READ, 0,
+        LIBSSH2_SFTP_OPENFILE)
+      if handle != nil: break
+      elif client.session.session_last_errno() == LIBSSH2_ERROR_EAGAIN:
+        discard waitsocket(client.session, client.socket)
+      else:
+        let errmsg = client.session.getLastErrorMessage()
+        raise newException(SSHException, &"sftp: {remotePath}: {errmsg}")
 
-  f = open(localPath, fmWrite)
-  defer: f.close()
+    f = open(localPath, fmWrite)
 
-  while true:
-    let rc = handle.sftp_read(cast[ptr cstring](addr buffer[0]), blockSize)
-    if rc > 0:
-      let bytesWrite = f.writeBuffer(addr buffer[0], rc)
-      if bytesWrite != rc:
-        raise newException(SSHException, &"sftp: fail to write data: {bytesWrite} wrote, {rc} expected")
-      inc(bytesRead, rc)
-    elif rc == 0:
-      break # clean EOF: the only success path out of the loop
-    elif rc == LIBSSH2_ERROR_EAGAIN:
-      discard waitsocket(client.session, client.socket)
-    else:
-      let errmsg = client.session.getLastErrorMessage()
-      raise newException(SSHException, &"sftp: error reading {remotePath}: {errmsg} ({rc})")
-  discard handle.sftp_close()
+    while true:
+      let rc = handle.sftp_read(cast[ptr cstring](addr buffer[0]), blockSize)
+      if rc > 0:
+        let bytesWrite = f.writeBuffer(addr buffer[0], rc)
+        if bytesWrite != rc:
+          raise newException(SSHException, &"sftp: fail to write data: {bytesWrite} wrote, {rc} expected")
+        inc(bytesRead, rc)
+      elif rc == 0:
+        break # clean EOF: the only success path out of the loop
+      elif rc == LIBSSH2_ERROR_EAGAIN:
+        discard waitsocket(client.session, client.socket)
+      else:
+        let errmsg = client.session.getLastErrorMessage()
+        raise newException(SSHException, &"sftp: error reading {remotePath}: {errmsg} ({rc})")
+  finally:
+    if f != nil:
+      try: f.close()
+      except CatchableError: discard
+    closeHandle(handle, client.session, client.socket)
 
 proc mkdir*(client: SFTPClient, path: string, mode: uint64 = 0) =
   ## Creates a directory on the remote file system.
@@ -281,8 +303,9 @@ iterator items*(client: SFTPClient, path: string): tuple[name: string, attribute
       break # clean end of directory
     else:
       let errmsg = client.session.getLastErrorMessage()
+      closeHandle(handle, client.session, client.socket)
       raise newException(SSHException, &"sftp: error listing {path}: {errmsg} ({rc})")
-  discard handle.sftp_close()
+  closeHandle(handle, client.session, client.socket)
 
 proc dir*(client: SFTPClient, path: string): Future[seq[tuple[name: string, attributes: SftpAttributes]]] {.async.} =
   ## Lists the contents of a remote directory asynchronously.

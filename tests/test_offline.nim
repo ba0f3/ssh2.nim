@@ -15,9 +15,43 @@ import std/nativesockets
 import std/os
 import std/osproc
 import std/random
+import std/strutils
 import std/times
 import ssh2
 import mock_server
+
+suite "scp protocol helpers (no server)":
+  test "shellQuote leaves safe paths alone":
+    check shellQuote("/tmp/LICENSE") == "/tmp/LICENSE"
+    check shellQuote("a-b_c.d+e,f:g@h") == "a-b_c.d+e,f:g@h"
+
+  test "shellQuote quotes spaces and metacharacters":
+    check shellQuote("/tmp/space name.txt") == "'/tmp/space name.txt'"
+    check shellQuote("") == "''"
+    check shellQuote("/tmp/o'clock") == "'/tmp/o'\"'\"'clock'"
+    check shellQuote("/tmp/a;b") == "'/tmp/a;b'"
+
+  test "scpHeaderSize accepts valid headers":
+    check scpHeaderSize("C0644 1065 LICENSE\n", "/tmp/x") == 1065
+    check scpHeaderSize("C0644 0 empty\n", "/tmp/x") == 0
+
+  test "scpHeaderSize rejects negative sizes":
+    expect SSHException:
+      discard scpHeaderSize("C0644 -5 evil\n", "/tmp/x")
+
+  test "scpHeaderSize rejects garbage":
+    expect SSHException:
+      discard scpHeaderSize("C0644 nope name\n", "/tmp/x")
+    expect SSHException:
+      discard scpHeaderSize("garbage\n", "/tmp/x")
+    expect SSHException:
+      discard scpHeaderSize("", "/tmp/x")
+    expect SSHException:
+      discard scpHeaderSize("\x01scp: nope\n", "/tmp/x")
+
+  test "scpHeaderSize rejects overlong headers":
+    expect SSHException:
+      discard scpHeaderSize("C0644 5 " & 'x'.repeat(5000) & "\n", "/tmp/x")
 
 suite "mock helper (no server)":
   test "handleMockUnavailable raises in strict mode":
