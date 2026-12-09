@@ -55,25 +55,39 @@ class MockServer(asyncssh.SSHServer):
 
 def exec_output(cmd):
     if cmd == "uptime":
-        return " 12:00:00 up 1 day,  1 user,  load average: 0.00\n", 0
+        return " 12:00:00 up 1 day,  1 user,  load average: 0.00\n", "", 0
+    if cmd.startswith("echoerr "):
+        return "", cmd[len("echoerr "):] + "\n", 0
+    if cmd == "outerr":
+        return "out line\n", "err line\n", 0
+    if cmd.startswith("bigout"):
+        rest = cmd[len("bigout"):].strip()
+        try:
+            n = int(rest) if rest else 65536
+        except ValueError:
+            return "mock: bad bigout size\n", "", 1
+        n = max(0, min(n, 1024 * 1024))
+        return "x" * n + "\n", "", 0
     if cmd.startswith("echo "):
-        return cmd[len("echo "):] + "\n", 0
+        return cmd[len("echo "):] + "\n", "", 0
     if cmd.startswith("exit "):
         try:
-            return "", int(cmd[len("exit "):].strip())
+            return "", "", int(cmd[len("exit "):].strip())
         except ValueError:
-            return "mock: bad exit code\n", 1
+            return "", "mock: bad exit code\n", 1
     if cmd.startswith("date"):
-        return datetime.datetime.now().strftime("%H:%M:%S.%f") + "\n", 0
-    return "mock: unknown command: %s\n" % cmd, 127
+        return datetime.datetime.now().strftime("%H:%M:%S.%f") + "\n", "", 0
+    return "mock: unknown command: %s\n" % cmd, "", 127
 
 
 async def handle_exec(stdin, stdout, stderr):
     """Stream-session handler for non-SCP exec commands."""
     cmd = stdin.channel.get_command() or ""
-    out, code = exec_output(cmd)
+    out, err, code = exec_output(cmd)
     if out:
         stdout.write(out)
+    if err:
+        stderr.write(err)
     stdout.channel.exit(code)
 
 

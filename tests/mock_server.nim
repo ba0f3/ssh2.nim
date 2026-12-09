@@ -120,6 +120,12 @@ proc stopMockServer*(mock: MockServer) =
     except CatchableError:
       discard
   if mock.root.len > 0 and dirExists(mock.root):
+    # SFTP mkdir with wrong modes can leave unlistable subdirs behind;
+    # restore traversal rights before removal (test-only cleanup).
+    try:
+      discard execShellCmd("chmod -R u+rwx '" & mock.root & "'")
+    except CatchableError:
+      discard
     try:
       removeDir(mock.root)
     except CatchableError:

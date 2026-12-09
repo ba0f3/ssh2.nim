@@ -9,6 +9,7 @@ tests/test_scp
 tests/test_sftp
 tests/test_stress
 tests/test_offline
+tests/test_edgecases
 tests/nimcache/
 # local download copies written by the integration tests into the repo
 # root in external-sshd mode (exact names: a TEST* glob would also match
