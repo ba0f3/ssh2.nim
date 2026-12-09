@@ -116,9 +116,10 @@ proc put*(client: SFTPClient, localPath, remotePath: string) {.async.} =
 
   # NB: libssh2's sftp_open wrapper drops flags/mode (it always sends
   # 0, 0), so call sftp_open_ex directly.
+  # NB: the libssh2 wrapper defines LIBSSH2_SFTP_S_* in decimal, but the
+  # SFTP protocol uses Unix octal modes -- use 0o literals directly.
   const openFlags = LIBSSH2_FXF_WRITE or LIBSSH2_FXF_CREAT or LIBSSH2_FXF_TRUNC
-  const openMode = LIBSSH2_SFTP_S_IRUSR or LIBSSH2_SFTP_S_IWUSR or
-    LIBSSH2_SFTP_S_IRGRP or LIBSSH2_SFTP_S_IROTH
+  const openMode = 0o644'i64
   try:
     while true:
       handle = client.sftp_session.sftp_open_ex(
@@ -229,12 +230,22 @@ proc mkdir*(client: SFTPClient, path: string, mode: uint64 = 0) =
   ##   path: Path where to create the directory
   ##   mode: Unix-style permission mode (default: rwxr-xr-x)
   ##
-  ## Note: If mode is 0, default permissions (0755) will be used
+  ## Note: If mode is 0, default permissions (0755) will be used.
+  ## NB: LIBSSH2_SFTP_S_* constants in the wrapper are decimal, not
+  ## octal -- use a 0o literal for the Unix mode.
   var mode = mode
   if mode == 0:
-    mode = LIBSSH2_SFTP_S_IRWXU or LIBSSH2_SFTP_S_IRGRP or LIBSSH2_SFTP_S_IXGRP or LIBSSH2_SFTP_S_IROTH or LIBSSH2_SFTP_S_IXOTH
+    mode = 0o755'u64
 
-  wait(client.session, client.socket, client.sftp_session.sftp_mkdir(path, mode))
+  while true:
+    let rc = client.sftp_session.sftp_mkdir(path, mode)
+    if rc == LIBSSH2_ERROR_EAGAIN:
+      discard waitsocket(client.session, client.socket)
+    elif rc == 0:
+      break
+    else:
+      raise newException(SSHException,
+        &"sftp: {path}: {client.session.getLastErrorMessage()}")
 
 proc rmdir*(client: SFTPClient, path: string) =
   ## Removes a directory from the remote file system.
@@ -243,14 +254,30 @@ proc rmdir*(client: SFTPClient, path: string) =
   ##   path: Path to the directory to remove
   ##
   ## Note: Directory must be empty to be removed
-  wait(client.session, client.socket, client.sftp_session.sftp_rmdir(path))
+  while true:
+    let rc = client.sftp_session.sftp_rmdir(path)
+    if rc == LIBSSH2_ERROR_EAGAIN:
+      discard waitsocket(client.session, client.socket)
+    elif rc == 0:
+      break
+    else:
+      raise newException(SSHException,
+        &"sftp: {path}: {client.session.getLastErrorMessage()}")
 
 proc unlink*(client: SFTPClient, path: string) =
   ## Removes a file from the remote file system.
   ##
   ## Parameters:
   ##   path: Path to the file to remove
-  wait(client.session, client.socket, client.sftp_session.sftp_unlink(path))
+  while true:
+    let rc = client.sftp_session.sftp_unlink(path)
+    if rc == LIBSSH2_ERROR_EAGAIN:
+      discard waitsocket(client.session, client.socket)
+    elif rc == 0:
+      break
+    else:
+      raise newException(SSHException,
+        &"sftp: {path}: {client.session.getLastErrorMessage()}")
 
 proc rename*(client: SFTPClient, sourcefile, destfile: string) {.async.} =
   ## Renames or moves a file on the remote file system.
@@ -258,7 +285,15 @@ proc rename*(client: SFTPClient, sourcefile, destfile: string) {.async.} =
   ## Parameters:
   ##   sourcefile: Current path of the file
   ##   destfile: New path for the file
-  wait(client.session, client.socket, client.sftp_session.sftp_rename(sourcefile, destfile))
+  while true:
+    let rc = client.sftp_session.sftp_rename(sourcefile, destfile)
+    if rc == LIBSSH2_ERROR_EAGAIN:
+      discard waitsocket(client.session, client.socket)
+    elif rc == 0:
+      break
+    else:
+      raise newException(SSHException,
+        &"sftp: {sourcefile}: {client.session.getLastErrorMessage()}")
 
 iterator items*(client: SFTPClient, path: string): tuple[name: string, attributes: SftpAttributes] =
   ## Iterates over the contents of a remote directory.

@@ -55,14 +55,19 @@ proc permissionBits(path: string): int =
 proc shellQuote*(path: string): string =
   ## Quote a remote path for `scp -t`/`scp -f` so spaces and shell
   ## metacharacters survive literally (POSIX single-quote rules).
-  ## Paths using only safe characters pass through unchanged.
+  ## Paths using only safe characters pass through unchanged, except
+  ## any path with a component starting with `-` (leading dash or
+  ## `/-`), which a remote shell would parse as flags.
   const safe = {'a'..'z', 'A'..'Z', '0'..'9',
                 '/', '.', '-', '_', '+', '=', ',', ':', '@'}
-  var needsQuote = path.len == 0
-  for c in path:
-    if c notin safe:
-      needsQuote = true
-      break
+  var needsQuote = path.len == 0 or path.startsWith("-")
+  if not needsQuote and "/-" in path:
+    needsQuote = true
+  if not needsQuote:
+    for c in path:
+      if c notin safe:
+        needsQuote = true
+        break
   if not needsQuote:
     return path
   result = newStringOfCap(path.len + 2)
@@ -83,17 +88,31 @@ proc scpHeaderSize*(header, remotePath: string): int =
     raise newException(SSHException,
       &"scp: {remotePath}: file header too long")
   let parts = line.split(' ', maxsplit = 2)
-  if parts.len != 3 or not parts[0].startsWith("C"):
+  if parts.len != 3 or parts[0].len != 5 or parts[0][0] != 'C' or
+      parts[2].len == 0:
     raise newException(SSHException,
       &"scp: {remotePath}: bad file header: {line}")
+  for i in 1 .. 4:
+    if parts[0][i] notin {'0'..'7'}:
+      raise newException(SSHException,
+        &"scp: {remotePath}: bad file header: {line}")
   try:
     result = parseInt(parts[1])
-  except ValueError:
+  except Exception:
     raise newException(SSHException,
       &"scp: {remotePath}: bad file size: {parts[1]}")
   if result < 0:
     raise newException(SSHException,
       &"scp: {remotePath}: negative file size: {result}")
+
+proc scpCmd*(mode, remotePath: string): string =
+  ## Builds the remote `scp -t/-f` command. A `--` separator is added
+  ## when the path starts with `-`: quoting alone is not enough, since
+  ## the shell strips quotes before the server parses flags.
+  if remotePath.startsWith("-"):
+    result = "scp " & mode & " -- " & shellQuote(remotePath)
+  else:
+    result = "scp " & mode & " " & shellQuote(remotePath)
 
 proc freeChannel(channel: libssh2.Channel, session: Session,
                  socket: AsyncSocket) =
@@ -237,7 +256,7 @@ proc uploadFile*(scp: SCPClient, localPath, remotePath: string) {.async.} =
         raise newException(SSHException, &"scp: {remotePath}: {errmsg}")
       else:
         discard waitsocket(scp.session, scp.socket)
-    let cmd = "scp -t " & shellQuote(remotePath)
+    let cmd = scpCmd("-t", remotePath)
     while true:
       let rc = channel.channel_exec(cmd.cstring)
       if rc == LIBSSH2_ERROR_EAGAIN:
@@ -299,7 +318,7 @@ proc downloadFile*(scp: SCPClient, remotePath, localPath: string) {.async.} =
         raise newException(SSHException, &"scp: {remotePath}: {errmsg}")
       else:
         discard waitsocket(scp.session, scp.socket)
-    let cmd = "scp -f " & shellQuote(remotePath)
+    let cmd = scpCmd("-f", remotePath)
     while true:
       let rc = channel.channel_exec(cmd.cstring)
       if rc == LIBSSH2_ERROR_EAGAIN:
