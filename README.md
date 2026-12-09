@@ -27,6 +27,11 @@ brew install libssh2
 vcpkg install libssh2:x64-windows
 ```
 
+On macOS, `brew install libssh2` (or MacPorts) puts the dylib outside
+dyld's default search path. The package embeds `/opt/homebrew/lib`,
+`/usr/local/lib` and `/opt/local/lib` rpaths, so importing `ssh2` finds it
+without extra linker flags.
+
 2. Install using Nimble:
 
 ```bash

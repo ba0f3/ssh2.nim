@@ -79,7 +79,7 @@ proc shellQuote*(path: string): string =
       result.add(c)
   result.add('\'')
 
-proc scpHeaderSize*(header, remotePath: string): int =
+proc scpHeaderSize*(header, remotePath: string): int64 =
   ## Validates a `C<mode> <size> <name>` response line and returns the
   ## file size. Rejects malformed lines and negative sizes before any
   ## local file is created.
@@ -97,7 +97,7 @@ proc scpHeaderSize*(header, remotePath: string): int =
       raise newException(SSHException,
         &"scp: {remotePath}: bad file header: {line}")
   try:
-    result = parseInt(parts[1])
+    result = parseBiggestInt(parts[1])
   except Exception:
     raise newException(SSHException,
       &"scp: {remotePath}: bad file size: {parts[1]}")
@@ -114,6 +114,27 @@ proc scpCmd*(mode, remotePath: string): string =
   else:
     result = "scp " & mode & " " & shellQuote(remotePath)
 
+proc validateRemotePath(remotePath: string) =
+  ## Rejects paths that would truncate `cmd.cstring` or inject SCP lines.
+  if remotePath.len == 0:
+    raise newException(SSHException, "scp: empty remote path")
+  for c in remotePath:
+    if c in {'\0', '\n', '\r'}:
+      raise newException(SSHException,
+        &"scp: invalid remote path: {remotePath.repr}")
+
+proc scpHeaderFilename(localPath, remotePath: string): string =
+  ## For directory targets (`/tmp/`) the sink needs the local basename.
+  result = if remotePath.endsWith("/"): extractFilename(localPath)
+           else: extractFilename(remotePath)
+  if result.len == 0 or result == "." or result == "..":
+    raise newException(SSHException,
+      &"scp: invalid header filename: {result.repr}")
+  for c in result:
+    if c in {'\0', '\n', '\r', '/', '\\'}:
+      raise newException(SSHException,
+        &"scp: invalid header filename: {result.repr}")
+
 proc freeChannel(channel: libssh2.Channel, session: Session,
                  socket: AsyncSocket) =
   ## Best-effort channel teardown for error paths. Never raises.
@@ -125,7 +146,8 @@ proc freeChannel(channel: libssh2.Channel, session: Session,
       let rc = channel.channel_close()
       if rc != LIBSSH2_ERROR_EAGAIN:
         break
-      discard waitsocket(session, socket)
+      if waitsocket(session, socket, 100) <= 0:
+        break
       inc guard
     discard channel.channel_free()
   except CatchableError:
@@ -138,7 +160,7 @@ proc sendAck(channel: libssh2.Channel, session: Session,
   while true:
     let rc = channel.channel_write(cast[cstring](addr ack), 1)
     if rc == LIBSSH2_ERROR_EAGAIN or rc == 0:
-      discard waitsocket(session, socket)
+      waitSocketOrRaise(session, socket)
     elif rc == 1:
       break
     else:
@@ -146,26 +168,39 @@ proc sendAck(channel: libssh2.Channel, session: Session,
 
 proc readScpLine(channel: libssh2.Channel, session: Session,
                  socket: AsyncSocket, remotePath, what: string): string =
-  ## Reads a `\n`-terminated SCP protocol line, capped at scpMaxLineLen.
+  ## Reads a `\n`-terminated SCP protocol line one byte at a time,
+  ## capped at scpMaxLineLen: pipelined bytes after the newline belong
+  ## to the next protocol step and must not be consumed here.
   result = newStringOfCap(128)
-  var buf: array[64, char]
-  while not result.endsWith("\n"):
+  var b: char
+  while true:
     if result.len >= scpMaxLineLen:
       raise newException(SSHException,
         &"scp: {remotePath}: {what} too long")
-    let rc = channel.channel_read(addr buf, buf.len)
-    if rc > 0:
-      let prev = result.len
-      result.setLen(prev + rc)
-      copyMem(addr result[prev], addr buf[0], rc)
+    let rc = channel.channel_read(addr b, 1)
+    if rc == 1:
+      result.add(b)
+      if b == '\n':
+        break
     elif rc == 0:
       break # EOF: caller validates content
     elif rc == LIBSSH2_ERROR_EAGAIN:
-      discard waitsocket(session, socket)
+      waitSocketOrRaise(session, socket)
     else:
       let errmsg = session.getLastErrorMessage()
       raise newException(SSHException,
         &"scp: {remotePath}: error reading {what}: {errmsg} ({rc})")
+
+proc remoteErrorText(channel: libssh2.Channel): string =
+  ## Best-effort, non-blocking drain of the remote stderr stream.
+  var buf: array[1024, char]
+  try:
+    let rc = channel.channel_read_stderr(addr buf, buf.len)
+    if rc > 0:
+      result = newString(rc.int)
+      copyMem(addr result[0], addr buf[0], rc.int)
+  except CatchableError:
+    discard
 
 proc readAck(channel: libssh2.Channel, session: Session,
              socket: AsyncSocket, remotePath, what: string) =
@@ -177,10 +212,13 @@ proc readAck(channel: libssh2.Channel, session: Session,
     if rc == 1:
       break
     elif rc == LIBSSH2_ERROR_EAGAIN:
-      discard waitsocket(session, socket)
+      waitSocketOrRaise(session, socket)
     else:
-      raise newException(SSHException,
-        &"scp: {remotePath}: no {what} ack from server ({rc})")
+      var msg = &"scp: {remotePath}: no {what} ack from server ({rc})"
+      let err = remoteErrorText(channel).strip()
+      if err.len > 0:
+        msg.add(": " & err)
+      raise newException(SSHException, msg)
   if b != '\0':
     let msg = readScpLine(channel, session, socket, remotePath,
                           what & " error")
@@ -199,7 +237,7 @@ proc writeAll(channel: libssh2.Channel, session: Session,
     let rc = channel.channel_write(
       cast[cstring](cast[uint](buf) + uint(offset)), total - offset)
     if rc == LIBSSH2_ERROR_EAGAIN or rc == 0:
-      discard waitsocket(session, socket)
+      waitSocketOrRaise(session, socket)
     elif rc < 0:
       raise newException(SSHException,
         &"scp: {remotePath}: {what} failed: error {rc} after {offset} of {total} bytes")
@@ -237,13 +275,17 @@ proc uploadFile*(scp: SCPClient, localPath, remotePath: string) {.async.} =
     f: File
   if not localPath.fileExists():
     raise newException(FileNotFoundException, &"{localPath}: No such file or directory")
+  # Validate before opening a channel: a bad path must never reach
+  # `channel_exec` or inject an extra SCP protocol line.
+  validateRemotePath(remotePath)
+  let headerName = scpHeaderFilename(localPath, remotePath)
   # Open the source before creating the remote file: sending to an
   # existing destination truncates it, which must not happen if the
   # source then turns out to be unreadable.
   f = open(localPath, fmRead)
   defer: f.close()
   let
-    size = getFileSize(localPath).int
+    size = getFileSize(localPath)
     mode = permissionBits(localPath)
   var channel: libssh2.Channel = nil
   try:
@@ -255,12 +297,12 @@ proc uploadFile*(scp: SCPClient, localPath, remotePath: string) {.async.} =
         let errmsg = scp.session.getLastErrorMessage()
         raise newException(SSHException, &"scp: {remotePath}: {errmsg}")
       else:
-        discard waitsocket(scp.session, scp.socket)
+        waitSocketOrRaise(scp.session, scp.socket)
     let cmd = scpCmd("-t", remotePath)
     while true:
       let rc = channel.channel_exec(cmd.cstring)
       if rc == LIBSSH2_ERROR_EAGAIN:
-        discard waitsocket(scp.session, scp.socket)
+        waitSocketOrRaise(scp.session, scp.socket)
       elif rc == 0:
         break
       else:
@@ -269,7 +311,7 @@ proc uploadFile*(scp: SCPClient, localPath, remotePath: string) {.async.} =
     # The sink sends its ready byte before reading the C header.
     readAck(channel, scp.session, scp.socket, remotePath, "ready")
     let headLine = "C" & toOct(mode, 4) & " " & $size & " " &
-      extractFilename(remotePath) & "\n"
+      headerName & "\n"
     writeAll(channel, scp.session, scp.socket,
              addr headLine[0], headLine.len, remotePath, "header")
     readAck(channel, scp.session, scp.socket, remotePath, "header")
@@ -308,6 +350,8 @@ proc downloadFile*(scp: SCPClient, remotePath, localPath: string) {.async.} =
     channel: libssh2.Channel = nil
     buffer: array[1024, char]
     f: File
+    tmpPath: string = ""
+  validateRemotePath(remotePath)
   try:
     while true:
       channel = scp.session.channel_open_session()
@@ -317,12 +361,12 @@ proc downloadFile*(scp: SCPClient, remotePath, localPath: string) {.async.} =
         let errmsg = scp.session.getLastErrorMessage()
         raise newException(SSHException, &"scp: {remotePath}: {errmsg}")
       else:
-        discard waitsocket(scp.session, scp.socket)
+        waitSocketOrRaise(scp.session, scp.socket)
     let cmd = scpCmd("-f", remotePath)
     while true:
       let rc = channel.channel_exec(cmd.cstring)
       if rc == LIBSSH2_ERROR_EAGAIN:
-        discard waitsocket(scp.session, scp.socket)
+        waitSocketOrRaise(scp.session, scp.socket)
       elif rc == 0:
         break
       else:
@@ -335,27 +379,37 @@ proc downloadFile*(scp: SCPClient, remotePath, localPath: string) {.async.} =
     # Read the "C<mode> <size> <name>\n" header, then validate it
     # before creating the local file: a negative size must never
     # silently truncate or over-allocate.
-    let
-      header = readScpLine(channel, scp.session, scp.socket,
+    let header = readScpLine(channel, scp.session, scp.socket,
                            remotePath, "file header")
-      size = scpHeaderSize(header, remotePath)
+    if header.len > 0 and header[0] in {'\1', '\2'}:
+      # `scp -f` reports remote open failures as an error line instead
+      # of a C header; surface that message like readAck does.
+      try: sendAck(channel, scp.session, scp.socket)
+      except CatchableError: discard
+      raise newException(SSHException,
+        "scp: " & remotePath & ": " & header[1..^1].strip())
+    let size = scpHeaderSize(header, remotePath)
 
     sendAck(channel, scp.session, scp.socket)
 
-    f = open(localPath, fmWrite)
-    var received = 0
+    # Stage in a sibling temp file: localPath stays intact until the
+    # transfer and its trailing ACK both succeed.
+    tmpPath = tempDownloadPath(localPath)
+    f = open(tmpPath, fmWrite)
+    var received: int64 = 0
     while received < size:
-      let rc = channel.channel_read(addr buffer, min(buffer.len, size - received))
+      let rc = channel.channel_read(addr buffer,
+        min(int64(buffer.len), size - received).int)
       if rc > 0:
         let bytesWrite = f.writeBuffer(addr buffer, rc)
         if bytesWrite != rc:
           raise newException(SSHException, &"scp: fail to write data: {bytesWrite} wrote, {rc} expected")
-        inc(received, rc)
+        inc(received, int64(rc))
       elif rc == 0:
         raise newException(SSHException,
           &"scp: {remotePath}: unexpected EOF after {received} of {size} bytes")
       elif rc == LIBSSH2_ERROR_EAGAIN:
-        discard waitsocket(scp.session, scp.socket)
+        waitSocketOrRaise(scp.session, scp.socket)
       else:
         let errmsg = scp.session.getLastErrorMessage()
         raise newException(SSHException, &"scp: error reading {remotePath}: {errmsg} ({rc})")
@@ -364,6 +418,10 @@ proc downloadFile*(scp: SCPClient, remotePath, localPath: string) {.async.} =
     # carries a server-side error message.
     readAck(channel, scp.session, scp.socket, remotePath, "trailer")
     sendAck(channel, scp.session, scp.socket)
+    f.close()
+    f = nil
+    moveFile(tmpPath, localPath)
+    tmpPath = ""
 
     wait(scp.session, scp.socket, channel.channel_send_eof())
     wait(scp.session, scp.socket, channel.channel_wait_eof())
@@ -374,4 +432,5 @@ proc downloadFile*(scp: SCPClient, remotePath, localPath: string) {.async.} =
     if f != nil:
       try: f.close()
       except CatchableError: discard
+    removeTempFile(tmpPath)
     freeChannel(channel, scp.session, scp.socket)

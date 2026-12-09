@@ -24,6 +24,12 @@ import asyncssh
 USERNAME = "nim"
 PASSWORD = "secret"
 
+# Remote paths ending in SHORT_SCP advertise 4096 extra bytes in the SCP
+# C header and then stop sending mid-stream (fault injection for
+# bounded-EAGAIN / atomic-download regressions).
+SHORT_SCP_SUFFIX = b"SHORT_SCP"
+SHORT_SCP_EXTRA = 4096
+
 
 def load_authorized_key(script_dir):
     """Public key blob (without comment) backing key-auth tests."""
@@ -101,6 +107,7 @@ class FaultInjectingSFTPServer(asyncssh.SFTPServer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._fail_read_handles = set()
+        self._short_scp_handles = set()
 
     def open(self, path, pflags, attrs):
         handle = super().open(path, pflags, attrs)
@@ -109,14 +116,35 @@ class FaultInjectingSFTPServer(asyncssh.SFTPServer):
                 handle.fail_read = True
             except (AttributeError, TypeError):
                 self._fail_read_handles.add(id(handle))
+        if path.endswith(SHORT_SCP_SUFFIX):
+            try:
+                handle.short_scp = True
+            except (AttributeError, TypeError):
+                self._short_scp_handles.add(id(handle))
         return handle
 
-    def read(self, file_obj, offset, size):
+    async def read(self, file_obj, offset, size):
         if getattr(file_obj, "fail_read", False) or \
                 id(file_obj) in self._fail_read_handles:
             raise asyncssh.SFTPError(asyncssh.FX_FAILURE,
                                      "injected read error")
+        if getattr(file_obj, "short_scp", False) or \
+                id(file_obj) in self._short_scp_handles:
+            # Send the first block, then stall forever: the C header
+            # advertises more bytes than the server ever delivers.
+            if offset > 0:
+                await asyncio.sleep(30)
         return super().read(file_obj, offset, size)
+
+    def stat(self, path):
+        result = super().stat(path)
+        if path.endswith(SHORT_SCP_SUFFIX):
+            # Return SFTPAttrs: rebuilding an os.stat_result would drop
+            # the *_ns fields that asyncssh's SFTPAttrs.from_local needs.
+            attrs = asyncssh.SFTPAttrs.from_local(result)
+            attrs.size = (attrs.size or 0) + SHORT_SCP_EXTRA
+            return attrs
+        return result
 
 
 async def run_server(port, root, script_dir):

@@ -1,15 +1,13 @@
-## Edge-case / bug-probing tests for ssh2 (mock-backed).
+## Edge-case / regression tests for ssh2 (mock-backed).
 ##
-## Tests-first pass: these probes assert *desired* behavior. Several are
-## expected to FAIL against the current implementation - each failure is
-## a bug to fix later. No `src/` changes in this pass; only this file and
-## `tests/mock_sshd/server.py` (new `echoerr`/`outerr`/`bigout` commands).
+## Offline unit probes plus integration probes that exercise failure
+## paths against the mock SSH server (tests/mock_sshd/server.py).
 ##
 ## Run: `nim c -r tests/test_edgecases.nim`
 ## Like the other integration tests, targets the mock by default and an
 ## external sshd with SSH2_TEST_INTEGRATION=1.
 
-import asyncdispatch, os, sequtils, strutils
+import asyncdispatch, os, sequtils, strutils, times
 import ssh2
 import ssh2/scp
 import ssh2/sftp
@@ -26,6 +24,17 @@ template probe(name: string, body: untyped) =
     echo msg
     failures.add(msg)
 
+proc assertNoPartFiles(localDir: string) =
+  let parts = toSeq(walkFiles(localDir / "*.part.*"))
+  doAssert parts.len == 0, "leftover temp files: " & $parts
+
+proc openFdCount(): int =
+  ## Linux-only FD count; -1 elsewhere (used to detect connection leaks).
+  when defined(linux):
+    result = toSeq(walkDir("/proc/self/fd")).len
+  else:
+    result = -1
+
 # ---------------- offline unit probes (no server) ----------------
 
 proc runUnitProbes() =
@@ -36,7 +45,6 @@ proc runUnitProbes() =
   probe("shellQuote quotes spaces"):
     doAssert shellQuote("/tmp/space name.txt") == "'/tmp/space name.txt'"
   probe("shellQuote quotes leading dash"):
-    # Currently returns "-evil" unquoted -> BUG.
     doAssert shellQuote("-evil") == "'-evil'"
     doAssert shellQuote("/tmp/-dash.txt") == "'/tmp/-dash.txt'"
     doAssert shellQuote("--help") == "'--help'"
@@ -58,7 +66,6 @@ proc runUnitProbes() =
       raised = true
     doAssert raised, "negative size accepted"
   probe("scpHeaderSize rejects non-numeric modes"):
-    # Currently accepted (only checks startsWith "C") -> BUG.
     var raised = false
     try:
       discard scpHeaderSize("CABC 5 file\n", "/tmp/x")
@@ -128,6 +135,41 @@ proc runAuthProbes(host: string, port: Port) {.async.} =
     c.disconnect() # must not crash after failed connect
     c.disconnect()
     doAssert raised, "connect to closed port did not raise"
+  probe("failed connect does not leak FDs"):
+    var c = newSSHClient()
+    defer: c.disconnect()
+    let before = openFdCount()
+    for i in 0 ..< 5:
+      var failed = false
+      try:
+        await c.connect("127.0.0.1", "nim", Port(9), password = "x")
+      except CatchableError:
+        failed = true
+      doAssert failed, "connect to closed port succeeded"
+      doAssert c.session == nil and c.socket == nil,
+        "failed connect left session/socket alive"
+    if before >= 0:
+      doAssert openFdCount() <= before + 1,
+        "failed connects leaked FDs: " & $openFdCount() & " vs " & $before
+  probe("reconnect closes previous connection and stays usable"):
+    var c = newSSHClient()
+    defer: c.disconnect()
+    await c.connect(host, "nim", port, password = "secret")
+    let before = openFdCount()
+    await c.connect(host, "nim", port, password = "secret")
+    let (outp, _, code) = await c.execCommand("echo reconnect-ok")
+    doAssert code == 0 and outp == "reconnect-ok\n", "reconnect wedged session"
+    if before >= 0:
+      doAssert openFdCount() <= before + 1,
+        "reconnect leaked FDs: " & $openFdCount() & " vs " & $before
+  probe("connect after disconnect re-initializes libssh2"):
+    var c = newSSHClient()
+    defer: c.disconnect()
+    c.disconnect()
+    await c.connect(host, "nim", port, password = "secret")
+    doAssert c.ownsLibRef, "libssh2 was not re-initialized"
+    let (outp, _, code) = await c.execCommand("echo reinit-ok")
+    doAssert code == 0 and outp == "reinit-ok\n"
 
 proc runExecProbes(host: string, port: Port, user, password: string) {.async.} =
   var client = newSSHClient()
@@ -221,7 +263,6 @@ proc runSftpProbes(host: string, port: Port, user, password,
     doAssert raised, "put to missing dir did not raise"
 
   probe("sftp mkdir existing raises"):
-    # wait() discards mkdir rc -> currently does NOT raise -> BUG.
     sftp.mkdir("/tmp/mkdir-edge")
     var raised = false
     try:
@@ -245,9 +286,7 @@ proc runSftpProbes(host: string, port: Port, user, password,
     doAssert raised, "unlink missing did not raise"
 
   probe("sftp rmdir non-empty raises"):
-    # Set up via local FS (mock.root == localDir) to isolate rmdir logic
-    # from the mkdir-permissions bug: SFTP mkdir currently creates
-    # unusable 0255 dirs.
+    # Set up via local FS (mock.root == localDir).
     if useExternalSsh():
       # External sshd: no local-FS access to server root; best effort.
       sftp.mkdir("/tmp/nonempty-edge")
@@ -294,8 +333,7 @@ proc runSftpProbes(host: string, port: Port, user, password,
     doAssert raised, "dir missing did not raise"
 
   probe("sftp mkdir creates usable dir"):
-    # Focused mkdir test: dir created via SFTP must be listable and
-    # writable. Currently FAILS (0255 perms from decimal/octal mixup).
+    # Dir created via SFTP must be listable and writable.
     sftp.mkdir("/tmp/mkdir-usable-edge")
     try:
       discard await sftp.dir("/tmp/mkdir-usable-edge")
@@ -334,7 +372,7 @@ proc runSftpProbes(host: string, port: Port, user, password,
       try: removeDir(localDir / "tmp" / "empty-dir-edge")
       except CatchableError: discard
 
-  probe("sftp iterator early break keeps session usable"):
+  probe("sftp.items early break closes handles, session stays usable"):
     for i in 0 ..< 100:
       for item in sftp.items("/tmp"):
         discard item.name
@@ -350,6 +388,48 @@ proc runSftpProbes(host: string, port: Port, user, password,
     var s3 = client.initSFTPClient()
     defer: s3.close()
     discard await s3.dir("/tmp")
+
+  probe("sftp rejects embedded NUL in paths"):
+    let bad = "/tmp/bad\0name"
+    var rejected = 0
+    template rejects(body: untyped) =
+      try: body
+      except SSHException: inc rejected
+    rejects: await sftp.put("LICENSE", bad)
+    rejects: await sftp.get(bad, localDir / "nul-back")
+    rejects: sftp.mkdir(bad)
+    rejects: sftp.rmdir(bad)
+    rejects: sftp.unlink(bad)
+    rejects: await sftp.rename(bad, "/tmp/ok")
+    rejects:
+      for item in sftp.items(bad):
+        discard item.name
+    doAssert rejected == 7, "only " & $rejected & " of 7 ops rejected NUL"
+    doAssert not fileExists(localDir / "nul-back"), "rejected get wrote a file"
+
+  probe("failed sftp.get preserves the local file and leaves no temp files"):
+    let lp = localDir / "sftp-preserve"
+    let sentinel = "pre-existing\x00content-12345\n"
+    writeFile(lp, sentinel)
+    var failed = 0
+    if not useExternalSsh():
+      await sftp.put("LICENSE", "/tmp/READ_ERROR")
+      try:
+        await sftp.get("/tmp/READ_ERROR", lp)
+      except SSHException:
+        inc failed
+      doAssert readFile(lp) == sentinel, "READ_ERROR clobbered local file"
+    try:
+      await sftp.get("/tmp/definitely-missing-ssh2-test", lp)
+    except SSHException:
+      inc failed
+    doAssert readFile(lp) == sentinel, "missing remote clobbered local file"
+    doAssert failed == (if useExternalSsh(): 1 else: 2),
+      "only " & $failed & " get failures raised"
+    assertNoPartFiles(localDir)
+    if not useExternalSsh():
+      try: sftp.unlink("/tmp/READ_ERROR")
+      except CatchableError: discard
 
 proc runScpProbes(host: string, port: Port, user, password,
                   localDir: string) {.async.} =
@@ -380,7 +460,7 @@ proc runScpProbes(host: string, port: Port, user, password,
 
   probe("scp leading-dash filename roundtrip"):
     # Absolute dash path survives (arg starts with '/'); bare relative
-    # "-..." is parsed as flags unless quoted -> BUG (unit level).
+    # "-..." is parsed as flags unless quoted by scpCmd.
     await scp.uploadFile("LICENSE", "/tmp/-dash.txt")
     await scp.downloadFile("/tmp/-dash.txt", localDir / "scp-dash-back")
     doAssert readFile("LICENSE") == readFile(localDir / "scp-dash-back")
@@ -419,6 +499,73 @@ proc runScpProbes(host: string, port: Port, user, password,
     # session must still work
     await scp.downloadFile("/tmp/scp-bin-edge", localDir / "scp-after-localfail")
     doAssert readFile(localDir / "scp-bin") == readFile(localDir / "scp-after-localfail")
+
+  probe("scp rejects control characters in remotePath"):
+    var rejected = 0
+    for c in ['\n', '\r', '\0']:
+      let bad = "/tmp/line" & $c & "break.txt"
+      try:
+        await scp.uploadFile("LICENSE", bad)
+      except SSHException:
+        inc rejected
+      try:
+        await scp.downloadFile(bad, localDir / "scp-control-back")
+      except SSHException:
+        inc rejected
+    doAssert rejected == 6, "only " & $rejected & " of 6 calls rejected"
+    doAssert not fileExists(localDir / "scp-control-back")
+    if not useExternalSsh():
+      doAssert not fileExists(localDir / "tmp" / "line"),
+        "injected protocol line created a remote file"
+
+  probe("scp upload to trailing-slash directory uses the local filename"):
+    await scp.uploadFile("LICENSE", "/tmp/")
+    let back = localDir / "scp-dir-back"
+    await scp.downloadFile("/tmp/LICENSE", back)
+    doAssert readFile(back) == readFile("LICENSE"), "directory upload mismatch"
+    if not useExternalSsh():
+      doAssert readFile(localDir / "tmp" / "LICENSE") == readFile("LICENSE")
+
+  probe("failed scp download preserves local file and leaves no temp files"):
+    let lp = localDir / "scp-preserve"
+    let sentinel = "pre-existing\x00content-12345\n"
+    writeFile(lp, sentinel)
+    var msg = ""
+    try:
+      await scp.downloadFile("/tmp/definitely-missing-ssh2-test", lp)
+    except SSHException as e:
+      msg = e.msg
+    doAssert msg.startsWith("scp: /tmp/definitely-missing-ssh2-test:"),
+      "unhelpful remote error: " & msg
+    doAssert "bad file header" notin msg, "header error instead of remote message: " & msg
+    doAssert readFile(lp) == sentinel, "missing remote clobbered local file"
+    assertNoPartFiles(localDir)
+
+  probe("short/stalled SCP download raises promptly"):
+    if not useExternalSsh():
+      await scp.uploadFile("LICENSE", "/tmp/SHORT_SCP")
+      let lp = localDir / "scp-short-back"
+      let sentinel = "pre-existing\x00content-12345\n"
+      writeFile(lp, sentinel)
+      let original = sshIoTimeoutMs
+      var failed = false
+      var msg = ""
+      let t0 = epochTime()
+      try:
+        sshIoTimeoutMs = 500
+        try:
+          await scp.downloadFile("/tmp/SHORT_SCP", lp)
+        except SSHException as e:
+          msg = e.msg
+          failed = true
+      finally:
+        let dt = epochTime() - t0
+        sshIoTimeoutMs = original
+        doAssert dt < 10.0, "stalled download took " & $dt & " s"
+      doAssert failed, "stalled download did not raise"
+      doAssert "timed out" in msg, "unexpected stalled-download error: " & msg
+      doAssert readFile(lp) == sentinel, "stalled download clobbered local file"
+      assertNoPartFiles(localDir)
 
 proc runAll(host: string, port: Port, user, password, localDir: string) {.async.} =
   runUnitProbes()

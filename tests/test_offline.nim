@@ -35,6 +35,10 @@ suite "scp protocol helpers (no server)":
     check scpHeaderSize("C0644 1065 LICENSE\n", "/tmp/x") == 1065
     check scpHeaderSize("C0644 0 empty\n", "/tmp/x") == 0
 
+  test "scpHeaderSize parses sizes beyond 2 GiB as int64":
+    check scpHeaderSize("C0644 3221225472 big\n", "/tmp/x") is int64
+    check scpHeaderSize("C0644 3221225472 big\n", "/tmp/x") == 3221225472'i64
+
   test "scpHeaderSize rejects negative sizes":
     expect SSHException:
       discard scpHeaderSize("C0644 -5 evil\n", "/tmp/x")
@@ -106,6 +110,15 @@ suite "scp/sftp re-exports":
     check attrs.filesize == 0
 
 suite "client lifecycle (no server)":
+  test "sshIoTimeoutMs defaults to 30s and is configurable":
+    check sshIoTimeoutMs == 30_000
+    let original = sshIoTimeoutMs
+    try:
+      sshIoTimeoutMs = 500
+      check sshIoTimeoutMs == 500
+    finally:
+      sshIoTimeoutMs = original
+
   test "newSSHClient initializes and disconnect is safe":
     let client = newSSHClient()
     check client != nil

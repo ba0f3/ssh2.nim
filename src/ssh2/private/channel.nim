@@ -6,7 +6,7 @@ proc initChannel*(ssh: SSHClient): SSHChannel =
   while true:
     result.impl = ssh.session.channel_open_session()
     if result.impl == nil and ssh.session.session_last_errno() == LIBSSH2_ERROR_EAGAIN:
-      discard ssh.waitsocket()
+      waitSocketOrRaise(ssh.session, ssh.socket)
     else:
       break
   if result.impl == nil:
@@ -22,6 +22,7 @@ proc exec*(channel: SSHChannel, command: string): bool =
     rc = channel.impl.channel_exec(command)
     if rc != LIBSSH2_ERROR_EAGAIN:
       break
+    waitSocketOrRaise(channel.client.session, channel.client.socket)
   return rc == 0
 
 proc read*(channel: SSHChannel): string =
@@ -35,7 +36,7 @@ proc read*(channel: SSHChannel): string =
     if rc > 0:
       stream.writeData(addr buffer, rc)
     elif rc == LIBSSH2_ERROR_EAGAIN:
-      discard waitsocket(channel.client)
+      waitSocketOrRaise(channel.client.session, channel.client.socket)
     else:
       break
   stream.setPosition(0)
@@ -52,7 +53,7 @@ proc readError*(channel: SSHChannel): string =
     if rc > 0:
       stream.writeData(addr buffer, rc)
     elif rc == LIBSSH2_ERROR_EAGAIN:
-      discard waitsocket(channel.client)
+      waitSocketOrRaise(channel.client.session, channel.client.socket)
     else:
       break
   stream.setPosition(0)
@@ -63,7 +64,7 @@ proc close*(channel: SSHChannel): bool =
   while true:
     rc = channel.impl.channel_close()
     if rc == LIBSSH2_ERROR_EAGAIN:
-      discard waitsocket(channel.client)
+      waitSocketOrRaise(channel.client.session, channel.client.socket)
     else:
       break
   return rc == 0

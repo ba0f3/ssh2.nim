@@ -56,12 +56,18 @@
 
 import asyncdispatch, asyncnet, nativesockets, strformat
 import libssh2
-import ssh2/private/[agent, channel, types, session]
+import ssh2/private/[agent, channel, types, session, utils]
 import ssh2/[scp, sftp]
 
 export agent, channel, types, session
 export scp, sftp
 export SSHException, AuthenticationException
+export sshIoTimeoutMs
+
+# libssh2 is dlopen()ed by bare filename on macOS; embed Homebrew and
+# MacPorts library dirs so downstream consumers importing ssh2 work too.
+when defined(macosx):
+  {.passL: "-Wl,-rpath,/opt/homebrew/lib -Wl,-rpath,/usr/local/lib -Wl,-rpath,/opt/local/lib".}
 
 proc newSSHClient*(): SSHClient =
   ## Creates a new SSH client and initializes the underlying libssh2 library.
@@ -102,6 +108,21 @@ proc disconnect*(ssh: SSHClient) =
     libssh2.exit()
     ssh.ownsLibRef = false
 
+proc resetConnection(s: SSHClient) =
+  ## Frees the current session/socket without touching the libssh2
+  ## reference count (used for reconnect and for failed connects).
+  if s.session != nil:
+    # session_free() cannot block on a broken socket, unlike the
+    # disconnect handshake in disconnect().
+    discard s.session.session_free()
+    s.session = nil
+  if s.socket != nil:
+    try:
+      s.socket.close()
+    except CatchableError:
+      discard
+    s.socket = nil
+
 proc connect*(s: SSHClient, hostname: string, username: string, port = Port(22), password = "", privKey = "", pubKey = "", useAgent = false) {.async.} =
   ## Establishes an SSH connection to a remote host with the specified authentication method.
   ##
@@ -122,37 +143,47 @@ proc connect*(s: SSHClient, hostname: string, username: string, port = Port(22),
   ## Raises:
   ##   SSHException: On connection or handshake failure
   ##   AuthenticationException: On authentication failure
-  s.socket = newAsyncSocket()
-  s.socket.setSockOpt(OptNoDelay, true, level = IPPROTO_TCP.cint)
-  await s.socket.connect(hostname, port)
-  s.session = initSession()
-  s.session.setBlocking(false)
-  s.session.handshake(s.socket.getFd())
+  if s.session != nil or s.socket != nil:
+    resetConnection(s)
+  if not s.ownsLibRef:
+    if init(0) != 0:
+      raise newException(SSHException, "libssh2 initialization failed")
+    s.ownsLibRef = true
+  try:
+    s.socket = newAsyncSocket()
+    s.socket.setSockOpt(OptNoDelay, true, level = IPPROTO_TCP.cint)
+    await s.socket.connect(hostname, port)
+    s.session = initSession()
+    s.session.setBlocking(false)
+    s.session.handshake(s.socket.getFd())
 
-  if useAgent:
-    let agent = initAgent(s.session)
-    try:
-      agent.connect()
-      agent.listIdentities()
+    if useAgent:
+      let agent = initAgent(s.session)
+      try:
+        agent.connect()
+        agent.listIdentities()
 
-      var authenticated = false
-      for identity in agent.identities:
-        try:
-          if agent.authenticate(identity, username):
-            authenticated = true
-            break
-        except AuthenticationException:
-          continue
-      if not authenticated:
-        raise newException(AuthenticationException,
-          &"Authentication with username {username} via ssh-agent failed!")
-    finally:
-      agent.close_agent()
-  else:
-    if privKey.len != 0:
-      discard s.session.authPublicKey(username, privKey, pubKey, password)
+        var authenticated = false
+        for identity in agent.identities:
+          try:
+            if agent.authenticate(identity, username):
+              authenticated = true
+              break
+          except AuthenticationException:
+            continue
+        if not authenticated:
+          raise newException(AuthenticationException,
+            &"Authentication with username {username} via ssh-agent failed!")
+      finally:
+        agent.close_agent()
     else:
-      discard s.session.authPassword(username, password)
+      if privKey.len != 0:
+        discard s.session.authPublicKey(username, privKey, pubKey, password)
+      else:
+        discard s.session.authPassword(username, password)
+  except CatchableError:
+    resetConnection(s)
+    raise
 
 proc execCommand*(s: SSHClient, command: string): Future[(string, string, int)] {.async.} =
   ## Executes a command on the remote host and returns its output.
