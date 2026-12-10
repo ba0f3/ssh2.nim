@@ -1,0 +1,2 @@
+# Python test dependency for the mock SSH server (tests/mock_sshd/).
+asyncssh>=2.0

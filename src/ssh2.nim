@@ -23,11 +23,23 @@
 ##     echo "Output: ", stdout
 ##     if stderr.len > 0:
 ##       echo "Errors: ", stderr
+##
+##     # SCP file transfer (no extra import needed)
+##     let scp = client.initSCPClient()
+##     await scp.uploadFile("local.txt", "/remote/path/file.txt")
+##
+##     # SFTP operations (no extra import needed)
+##     var sftp = client.initSFTPClient()
+##     defer: sftp.close()
+##     sftp.mkdir("/remote/new_dir")
 ##   finally:
 ##     client.disconnect()
 ##
 ## waitFor main()
 ## ```
+##
+## The `scp` and `sftp` submodules are re-exported, so no extra imports
+## are needed for file transfers.
 ##
 ## Authentication
 ## --------------
@@ -42,12 +54,20 @@
 ## * SSHException: General SSH errors
 ## * AuthenticationException: Authentication-related errors
 
-import asyncdispatch, asyncnet, strformat
-from libssh2 import init, free, exit
-import ssh2/private/[agent, channel, types, session]
-export SSHException, AuthenticationException
+import asyncdispatch, asyncnet, nativesockets, strformat
+import libssh2
+import ssh2/private/[agent, channel, types, session, utils]
+import ssh2/[scp, sftp]
 
 export agent, channel, types, session
+export scp, sftp
+export SSHException, AuthenticationException
+export sshIoTimeoutMs
+
+# libssh2 is dlopen()ed by bare filename on macOS; embed Homebrew and
+# MacPorts library dirs so downstream consumers importing ssh2 work too.
+when defined(macosx):
+  {.passL: "-Wl,-rpath,/opt/homebrew/lib -Wl,-rpath,/usr/local/lib -Wl,-rpath,/opt/local/lib".}
 
 proc newSSHClient*(): SSHClient =
   ## Creates a new SSH client and initializes the underlying libssh2 library.
@@ -58,6 +78,7 @@ proc newSSHClient*(): SSHClient =
   if init(0) != 0:
     raise newException(SSHException, "libssh2 initialization failed")
   result = new SSHClient
+  result.ownsLibRef = true
 
 proc disconnect*(ssh: SSHClient) =
   ## Cleanly disconnects the SSH session and frees resources.
@@ -68,12 +89,44 @@ proc disconnect*(ssh: SSHClient) =
   ## let client = newSSHClient()
   ## defer: client.disconnect()
   ## ```
+  ## Safe to call on a fresh or already-disconnected client.
+  if ssh == nil:
+    return
   if ssh.session != nil:
     ssh.session.close_session()
     ssh.session = nil
 
-  ssh.socket.close()
-  libssh2.exit()
+  if ssh.socket != nil:
+    try:
+      ssh.socket.close()
+    except CatchableError:
+      discard
+    ssh.socket = nil
+  # Invalidates transfer clients snapshotting the freed session.
+  inc(ssh.generation)
+  # Release this client's libssh2 reference exactly once; a second
+  # disconnect() must not decrement the process-wide count again.
+  if ssh.ownsLibRef:
+    libssh2.exit()
+    ssh.ownsLibRef = false
+
+proc resetConnection(s: SSHClient) =
+  ## Frees the current session/socket without touching the libssh2
+  ## reference count (used for reconnect and for failed connects).
+  ## Bumps the generation so pre-existing transfer clients fail fast
+  ## instead of touching the freed native session.
+  if s.session != nil:
+    # session_free() cannot block on a broken socket, unlike the
+    # disconnect handshake in disconnect().
+    discard s.session.session_free()
+    s.session = nil
+  if s.socket != nil:
+    try:
+      s.socket.close()
+    except CatchableError:
+      discard
+    s.socket = nil
+  inc(s.generation)
 
 proc connect*(s: SSHClient, hostname: string, username: string, port = Port(22), password = "", privKey = "", pubKey = "", useAgent = false) {.async.} =
   ## Establishes an SSH connection to a remote host with the specified authentication method.
@@ -95,27 +148,47 @@ proc connect*(s: SSHClient, hostname: string, username: string, port = Port(22),
   ## Raises:
   ##   SSHException: On connection or handshake failure
   ##   AuthenticationException: On authentication failure
-  s.socket = newAsyncSocket()
-  s.socket.setSockOpt(OptNoDelay, true, level = 6)
-  await s.socket.connect(hostname, port)
-  s.session = initSession()
-  s.session.setBlocking(false)
-  s.session.handshake(s.socket.getFd())
+  if s.session != nil or s.socket != nil:
+    resetConnection(s)
+  if not s.ownsLibRef:
+    if init(0) != 0:
+      raise newException(SSHException, "libssh2 initialization failed")
+    s.ownsLibRef = true
+  try:
+    s.socket = newAsyncSocket()
+    s.socket.setSockOpt(OptNoDelay, true, level = IPPROTO_TCP.cint)
+    await s.socket.connect(hostname, port)
+    s.session = initSession()
+    s.session.setBlocking(false)
+    s.session.handshake(s.socket.getFd())
 
-  if useAgent:
-    let agent = initAgent(s.session)
-    agent.connect()
-    agent.listIdentities()
+    if useAgent:
+      let agent = initAgent(s.session)
+      try:
+        agent.connect()
+        agent.listIdentities()
 
-    for identity in agent.identities:
-      if agent.authenticate(identity, username):
-        break
-    agent.close_agent()
-  else:
-    if privKey.len != 0:
-      discard s.session.authPublicKey(username, privKey, pubKey, password)
+        var authenticated = false
+        for identity in agent.identities:
+          try:
+            if agent.authenticate(identity, username):
+              authenticated = true
+              break
+          except AuthenticationException:
+            continue
+        if not authenticated:
+          raise newException(AuthenticationException,
+            &"Authentication with username {username} via ssh-agent failed!")
+      finally:
+        agent.close_agent()
     else:
-      discard s.session.authPassword(username, password)
+      if privKey.len != 0:
+        discard s.session.authPublicKey(username, privKey, pubKey, password)
+      else:
+        discard s.session.authPassword(username, password)
+  except CatchableError:
+    resetConnection(s)
+    raise
 
 proc execCommand*(s: SSHClient, command: string): Future[(string, string, int)] {.async.} =
   ## Executes a command on the remote host and returns its output.
@@ -132,18 +205,22 @@ proc execCommand*(s: SSHClient, command: string): Future[(string, string, int)] 
   ## Raises:
   ##   SSHException: If command execution fails
   var channel = initChannel(s)
-  if not channel.exec(command):
-    raise newException(SSHException, &"Error: {s.session.getLastErrorMessage()}")
+  try:
+    if not channel.exec(command):
+      raise newException(SSHException, &"Error: {s.session.getLastErrorMessage()}")
 
-  var
-    stdout: string
-    stderr: string
-    exitcode = 127
+    var
+      stdout: string
+      stderr: string
+      exitcode = 127
 
-  stdout = channel.read()
-  stderr = channel.read_error()
+    stdout = channel.read()
+    stderr = channel.read_error()
 
-  if channel.close():
-    exitcode = channel.get_exit_status()
-  channel.free()
-  result = (stdout, stderr, exitcode)
+    if channel.close():
+      exitcode = channel.get_exit_status()
+    channel.free()
+    channel.impl = nil
+    result = (stdout, stderr, exitcode)
+  finally:
+    closeAndFree(channel)
