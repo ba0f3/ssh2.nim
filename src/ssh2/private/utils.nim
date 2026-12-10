@@ -90,4 +90,58 @@ proc removeTempFile*(path: string) =
   except CatchableError:
     discard
 
+template checkGen*(c: untyped) =
+  ## Refuses to run a transfer client created before the owning
+  ## connection was replaced (reconnect, failed-connect cleanup,
+  ## disconnect). The native session it snapshots has been freed.
+  ## Zero-initialized clients (nil owner) skip the check and keep
+  ## their historical behavior.
+  if c.client != nil and c.gen != c.client.generation:
+    raise newException(SSHException,
+      "ssh: transfer client predates the current connection; re-create it")
+
+proc modeToPermissions*(mode: int): set[FilePermission] =
+  ## Unix permission bits (e.g. from an SCP C header or SFTP attrs)
+  ## to a Nim permission set for setFilePermissions.
+  if (mode and 0o400) != 0: result.incl(fpUserRead)
+  if (mode and 0o200) != 0: result.incl(fpUserWrite)
+  if (mode and 0o100) != 0: result.incl(fpUserExec)
+  if (mode and 0o040) != 0: result.incl(fpGroupRead)
+  if (mode and 0o020) != 0: result.incl(fpGroupWrite)
+  if (mode and 0o010) != 0: result.incl(fpGroupExec)
+  if (mode and 0o004) != 0: result.incl(fpOthersRead)
+  if (mode and 0o002) != 0: result.incl(fpOthersWrite)
+  if (mode and 0o001) != 0: result.incl(fpOthersExec)
+
+proc stageTempFile*(tmpPath: string) =
+  ## Locks a freshly created staging file down to owner-only access
+  ## before any payload lands in it.
+  try:
+    setFilePermissions(tmpPath, {fpUserRead, fpUserWrite})
+  except CatchableError as e:
+    removeTempFile(tmpPath)
+    raise newException(SSHException,
+      &"ssh: fail securing temp file {tmpPath}: {e.msg}")
+
+proc commitTempFile*(tmpPath, localPath: string, remoteMode = -1) =
+  ## Sets the staged file's final permissions, then atomically renames
+  ## it over the destination. An existing destination keeps its own
+  ## permissions; a new file inherits the remote mode when known
+  ## (negative means keep the private staging permissions).
+  try:
+    if fileExists(localPath):
+      setFilePermissions(tmpPath, getFilePermissions(localPath))
+    elif remoteMode >= 0:
+      setFilePermissions(tmpPath, modeToPermissions(remoteMode))
+  except CatchableError as e:
+    removeTempFile(tmpPath)
+    raise newException(SSHException,
+      &"ssh: fail setting permissions on {tmpPath}: {e.msg}")
+  try:
+    moveFile(tmpPath, localPath)
+  except CatchableError as e:
+    removeTempFile(tmpPath)
+    raise newException(SSHException,
+      &"ssh: fail moving {tmpPath} to {localPath}: {e.msg}")
+
 proc `|`*[T](a, b: T): T = cast[T](a or b)

@@ -256,6 +256,16 @@ proc initSCPClient*(ssh: SSHClient): SCPClient =
   ## Note: The SSH connection must be established before creating an SCP client.
   result.session = ssh.session
   result.socket = ssh.socket
+  result.client = ssh
+  result.gen = ssh.generation
+
+proc scpHeaderMode*(header, remotePath: string): int =
+  ## Extracts the Unix mode bits from a validated `C<mode> ...` line.
+  ## Call scpHeaderSize first; it rejects malformed headers.
+  let parts = header.strip().split(' ', maxsplit = 2)
+  result = 0
+  for i in 1 .. 4:
+    result = result shl 3 or (ord(parts[0][i]) - ord('0'))
 
 proc uploadFile*(scp: SCPClient, localPath, remotePath: string) {.async.} =
   ## Uploads a file from the local system to the remote server using SCP.
@@ -269,6 +279,7 @@ proc uploadFile*(scp: SCPClient, localPath, remotePath: string) {.async.} =
   ##   SSHException: If the transfer fails
   ##
   ## Note: File permissions are preserved during transfer
+  checkGen(scp)
   var
     buffer: array[1024, char]
     bytesRead: int
@@ -346,6 +357,13 @@ proc downloadFile*(scp: SCPClient, remotePath, localPath: string) {.async.} =
   ## channel (`scp -f`) instead of `scp_recv`, so no C `struct stat`
   ## crosses the FFI boundary (its layout differs between Nim's posix
   ## mapping and the C library on some targets, notably Windows).
+  ##
+  ## The payload stages in a sibling temp file locked to owner-only
+  ## access; the destination keeps its own permissions on replacement,
+  ## while a new file inherits the remote mode. The rename is the
+  ## commit point: channel teardown afterwards is best-effort, so it
+  ## can never turn a good download into a reported failure.
+  checkGen(scp)
   var
     channel: libssh2.Channel = nil
     buffer: array[1024, char]
@@ -396,6 +414,7 @@ proc downloadFile*(scp: SCPClient, remotePath, localPath: string) {.async.} =
     # transfer and its trailing ACK both succeed.
     tmpPath = tempDownloadPath(localPath)
     f = open(tmpPath, fmWrite)
+    stageTempFile(tmpPath)
     var received: int64 = 0
     while received < size:
       let rc = channel.channel_read(addr buffer,
@@ -418,14 +437,20 @@ proc downloadFile*(scp: SCPClient, remotePath, localPath: string) {.async.} =
     # carries a server-side error message.
     readAck(channel, scp.session, scp.socket, remotePath, "trailer")
     sendAck(channel, scp.session, scp.socket)
+    let remoteMode = scpHeaderMode(header, remotePath)
     f.close()
     f = nil
-    moveFile(tmpPath, localPath)
+    # Commit point: the rename replaces the destination atomically.
+    # Channel teardown below is best-effort from here on.
+    commitTempFile(tmpPath, localPath, remoteMode)
     tmpPath = ""
 
-    wait(scp.session, scp.socket, channel.channel_send_eof())
-    wait(scp.session, scp.socket, channel.channel_wait_eof())
-    wait(scp.session, scp.socket, channel.channel_wait_closed())
+    try:
+      wait(scp.session, scp.socket, channel.channel_send_eof())
+      wait(scp.session, scp.socket, channel.channel_wait_eof())
+      wait(scp.session, scp.socket, channel.channel_wait_closed())
+    except CatchableError:
+      discard
     discard channel.channel_free()
     channel = nil
   finally:

@@ -102,6 +102,8 @@ proc disconnect*(ssh: SSHClient) =
     except CatchableError:
       discard
     ssh.socket = nil
+  # Invalidates transfer clients snapshotting the freed session.
+  inc(ssh.generation)
   # Release this client's libssh2 reference exactly once; a second
   # disconnect() must not decrement the process-wide count again.
   if ssh.ownsLibRef:
@@ -111,6 +113,8 @@ proc disconnect*(ssh: SSHClient) =
 proc resetConnection(s: SSHClient) =
   ## Frees the current session/socket without touching the libssh2
   ## reference count (used for reconnect and for failed connects).
+  ## Bumps the generation so pre-existing transfer clients fail fast
+  ## instead of touching the freed native session.
   if s.session != nil:
     # session_free() cannot block on a broken socket, unlike the
     # disconnect handshake in disconnect().
@@ -122,6 +126,7 @@ proc resetConnection(s: SSHClient) =
     except CatchableError:
       discard
     s.socket = nil
+  inc(s.generation)
 
 proc connect*(s: SSHClient, hostname: string, username: string, port = Port(22), password = "", privKey = "", pubKey = "", useAgent = false) {.async.} =
   ## Establishes an SSH connection to a remote host with the specified authentication method.
@@ -200,18 +205,22 @@ proc execCommand*(s: SSHClient, command: string): Future[(string, string, int)] 
   ## Raises:
   ##   SSHException: If command execution fails
   var channel = initChannel(s)
-  if not channel.exec(command):
-    raise newException(SSHException, &"Error: {s.session.getLastErrorMessage()}")
+  try:
+    if not channel.exec(command):
+      raise newException(SSHException, &"Error: {s.session.getLastErrorMessage()}")
 
-  var
-    stdout: string
-    stderr: string
-    exitcode = 127
+    var
+      stdout: string
+      stderr: string
+      exitcode = 127
 
-  stdout = channel.read()
-  stderr = channel.read_error()
+    stdout = channel.read()
+    stderr = channel.read_error()
 
-  if channel.close():
-    exitcode = channel.get_exit_status()
-  channel.free()
-  result = (stdout, stderr, exitcode)
+    if channel.close():
+      exitcode = channel.get_exit_status()
+    channel.free()
+    channel.impl = nil
+    result = (stdout, stderr, exitcode)
+  finally:
+    closeAndFree(channel)

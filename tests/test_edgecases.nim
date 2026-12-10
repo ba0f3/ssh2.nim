@@ -11,6 +11,7 @@ import asyncdispatch, os, sequtils, strutils, times
 import ssh2
 import ssh2/scp
 import ssh2/sftp
+import ssh2/private/utils
 import mock_server
 
 var failures: seq[string] = @[]
@@ -93,6 +94,15 @@ proc runUnitProbes() =
     except SSHException:
       raised = true
     doAssert raised, "short header accepted"
+  probe("scpHeaderMode parses octal mode"):
+    doAssert scpHeaderMode("C0644 1065 LICENSE\n", "/tmp/x") == 0o644
+    doAssert scpHeaderMode("C0600 3 f\n", "/tmp/x") == 0o600
+    doAssert scpHeaderMode("C0755 0 d\n", "/tmp/x") == 0o755
+  probe("modeToPermissions maps mode bits"):
+    doAssert modeToPermissions(0o640) == {fpUserRead, fpUserWrite, fpGroupRead}
+    doAssert modeToPermissions(0o600) == {fpUserRead, fpUserWrite}
+    doAssert modeToPermissions(0o755) == {fpUserRead, fpUserWrite, fpUserExec,
+      fpGroupRead, fpGroupExec, fpOthersRead, fpOthersExec}
 
 # ---------------- integration probes ----------------
 
@@ -431,6 +441,34 @@ proc runSftpProbes(host: string, port: Port, user, password,
       try: sftp.unlink("/tmp/READ_ERROR")
       except CatchableError: discard
 
+  probe("sftp download keeps dest permissions, new files inherit remote mode"):
+    writeFile(localDir / "perm-src", "perm-content")
+    await sftp.put(localDir / "perm-src", "/tmp/perm-edge")
+    let lp = localDir / "sftp-perm-keep"
+    writeFile(lp, "old")
+    when defined(posix):
+      setFilePermissions(lp, {fpUserRead, fpUserWrite, fpGroupRead})
+    await sftp.get("/tmp/perm-edge", lp)
+    doAssert readFile(lp) == "perm-content"
+    when defined(posix):
+      doAssert getFilePermissions(lp) ==
+        {fpUserRead, fpUserWrite, fpGroupRead}, "dest perms clobbered"
+    # New destination inherits the remote mode (0600 here). Mock-only:
+    # the mock server ignores upload modes, so plant the remote file
+    # directly (mock.root == localDir).
+    when defined(posix):
+      if not useExternalSsh():
+        writeFile(localDir / "tmp" / "perm-remote0600", "perm-content")
+        setFilePermissions(localDir / "tmp" / "perm-remote0600",
+          {fpUserRead, fpUserWrite})
+        let lp2 = localDir / "sftp-perm-new"
+        if fileExists(lp2): removeFile(lp2)
+        await sftp.get("/tmp/perm-remote0600", lp2)
+        doAssert getFilePermissions(lp2) == {fpUserRead, fpUserWrite},
+          "new file did not inherit remote mode"
+    sftp.unlink("/tmp/perm-edge")
+    assertNoPartFiles(localDir)
+
 proc runScpProbes(host: string, port: Port, user, password,
                   localDir: string) {.async.} =
   var client = newSSHClient()
@@ -541,6 +579,30 @@ proc runScpProbes(host: string, port: Port, user, password,
     doAssert readFile(lp) == sentinel, "missing remote clobbered local file"
     assertNoPartFiles(localDir)
 
+  probe("scp download keeps dest permissions, new files inherit header mode"):
+    writeFile(localDir / "scp-perm-src", "perm-content")
+    await scp.uploadFile(localDir / "scp-perm-src", "/tmp/scp-perm-edge")
+    let lp = localDir / "scp-perm-keep"
+    writeFile(lp, "old")
+    when defined(posix):
+      setFilePermissions(lp, {fpUserRead, fpUserWrite, fpGroupRead})
+    await scp.downloadFile("/tmp/scp-perm-edge", lp)
+    doAssert readFile(lp) == "perm-content"
+    when defined(posix):
+      doAssert getFilePermissions(lp) ==
+        {fpUserRead, fpUserWrite, fpGroupRead}, "dest perms clobbered"
+      if not useExternalSsh():
+        # Mock-only: the mock server ignores upload modes, so plant the
+        # remote file directly (mock.root == localDir).
+        writeFile(localDir / "tmp" / "scp-perm-remote0600", "perm-content")
+        setFilePermissions(localDir / "tmp" / "scp-perm-remote0600",
+          {fpUserRead, fpUserWrite})
+        let lp2 = localDir / "scp-perm-new"
+        if fileExists(lp2): removeFile(lp2)
+        await scp.downloadFile("/tmp/scp-perm-remote0600", lp2)
+        doAssert getFilePermissions(lp2) == {fpUserRead, fpUserWrite},
+          "new file did not inherit header mode"
+
   probe("short/stalled SCP download raises promptly"):
     if not useExternalSsh():
       await scp.uploadFile("LICENSE", "/tmp/SHORT_SCP")
@@ -567,12 +629,54 @@ proc runScpProbes(host: string, port: Port, user, password,
       doAssert readFile(lp) == sentinel, "stalled download clobbered local file"
       assertNoPartFiles(localDir)
 
+proc runStaleProbes(host: string, port: Port, user, password,
+                    localDir: string) {.async.} =
+  ## Transfer clients created before a reconnect reference a freed
+  ## session; they must fail fast instead of touching it.
+  var c = newSSHClient()
+  try:
+    await c.connect(host, user, port, password = password)
+    let oldScp = c.initSCPClient()
+    var oldSftp = c.initSFTPClient()
+    await oldScp.uploadFile("LICENSE", "/tmp/stale-check")
+    await c.connect(host, user, port, password = password)
+    probe("stale SCP client fails fast after reconnect"):
+      var raised = false
+      try:
+        await oldScp.downloadFile("/tmp/stale-check", localDir / "stale-back")
+      except SSHException:
+        raised = true
+      doAssert raised, "stale SCP client did not raise"
+      doAssert not fileExists(localDir / "stale-back"),
+        "stale SCP client wrote a file"
+    probe("stale SFTP client fails fast after reconnect"):
+      var raised = 0
+      try:
+        discard await oldSftp.dir("/tmp")
+      except SSHException:
+        inc raised
+      try:
+        oldSftp.close()
+      except SSHException:
+        inc raised
+      doAssert raised == 2, "only " & $raised & " of 2 stale SFTP ops raised"
+    probe("fresh clients work after reconnect"):
+      let newScp = c.initSCPClient()
+      await newScp.downloadFile("/tmp/stale-check", localDir / "stale-back")
+      doAssert readFile("LICENSE") == readFile(localDir / "stale-back")
+      var newSftp = c.initSFTPClient()
+      defer: newSftp.close()
+      discard await newSftp.dir("/tmp")
+  finally:
+    c.disconnect()
+
 proc runAll(host: string, port: Port, user, password, localDir: string) {.async.} =
   runUnitProbes()
   await runAuthProbes(host, port)
   await runExecProbes(host, port, user, password)
   await runSftpProbes(host, port, user, password, localDir)
   await runScpProbes(host, port, user, password, localDir)
+  await runStaleProbes(host, port, user, password, localDir)
 
 proc runMock() =
   var mock: MockServer

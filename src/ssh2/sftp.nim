@@ -46,6 +46,20 @@ import libssh2, private/[types, utils, session]
 
 export SftpAttributes
 
+when defined(windows):
+  const ssh2dynlib = "libssh2.dll"
+elif defined(macosx):
+  const ssh2dynlib = "libssh2.1.dylib"
+else:
+  const ssh2dynlib = "libssh2.so.1"
+
+proc c_sftp_fstat_ex(h: SftpHandle, attrs: ptr SftpAttributes,
+                     setstat: cint): cint {.
+  cdecl, dynlib: ssh2dynlib, importc: "libssh2_sftp_fstat_ex".}
+  ## Direct binding: the wrapper's sftp_fstat takes attrs by value
+  ## (a struct copy, so retrieval would be lost) and the plain
+  ## libssh2_sftp_fstat name is a C macro, not an exported symbol.
+
 proc validatePath(path: string, what: string) =
   ## libssh2 takes paths as (ptr, len) but some C calls treat them as
   ## NUL-terminated; an embedded NUL would silently truncate the path.
@@ -83,6 +97,8 @@ proc initSFTPClient*(ssh: SSHClient): SFTPClient =
   ## Note: The SSH connection must be established before creating an SFTP client.
   result.session = ssh.session
   result.socket = ssh.socket
+  result.client = ssh
+  result.gen = ssh.generation
 
   while true:
     result.sftp_session = sftp_init(ssh.session)
@@ -100,11 +116,13 @@ proc close*(client: var SFTPClient) =
   ##   client: The SFTP client to close
   ##
   ## Note: Always close the SFTP session when done to free resources.
+  checkGen(client)
   if client.sftp_session != nil:
     discard client.sftp_session.sftp_shutdown()
     client.sftp_session = nil
 
 proc put*(client: SFTPClient, localPath, remotePath: string) {.async.} =
+  checkGen(client)
   validatePath(remotePath, "remote")
   var
     handle: SftpHandle = nil
@@ -189,6 +207,7 @@ proc get*(client: SFTPClient, remotePath, localPath: string) {.async.} =
   ## Note: The procedure uses a block size of 1024 bytes for efficient
   ## transfer and memory usage. The transfer is done asynchronously
   ## to prevent blocking the main thread.
+  checkGen(client)
   validatePath(remotePath, "remote")
   const blockSize = 1024
   var
@@ -211,9 +230,26 @@ proc get*(client: SFTPClient, remotePath, localPath: string) {.async.} =
         let errmsg = client.session.getLastErrorMessage()
         raise newException(SSHException, &"sftp: {remotePath}: {errmsg}")
 
-    # Stage in a sibling temp file: localPath stays intact until EOF.
+    # Stage in a sibling temp file locked to owner-only access:
+    # localPath stays intact with its own permissions until EOF.
     tmpPath = tempDownloadPath(localPath)
     f = open(tmpPath, fmWrite)
+    stageTempFile(tmpPath)
+
+    # Best-effort remote mode for a new destination file (existing
+    # destinations keep their own permissions at commit).
+    var remoteMode = -1
+    block fstatBlock:
+      var attrs: SftpAttributes
+      while true:
+        let frc = c_sftp_fstat_ex(handle, addr attrs, 0)
+        if frc == LIBSSH2_ERROR_EAGAIN:
+          waitSocketOrRaise(client.session, client.socket)
+        elif frc == 0:
+          remoteMode = attrs.permissions.int and 0o7777
+          break fstatBlock
+        else:
+          break fstatBlock
 
     while true:
       let rc = handle.sftp_read(cast[ptr cstring](addr buffer[0]), blockSize)
@@ -231,7 +267,7 @@ proc get*(client: SFTPClient, remotePath, localPath: string) {.async.} =
         raise newException(SSHException, &"sftp: error reading {remotePath}: {errmsg} ({rc})")
     f.close()
     f = nil
-    moveFile(tmpPath, localPath)
+    commitTempFile(tmpPath, localPath, remoteMode)
     tmpPath = ""
   finally:
     if f != nil:
@@ -250,6 +286,7 @@ proc mkdir*(client: SFTPClient, path: string, mode: uint64 = 0) =
   ## Note: If mode is 0, default permissions (0755) will be used.
   ## NB: LIBSSH2_SFTP_S_* constants in the wrapper are decimal, not
   ## octal -- use a 0o literal for the Unix mode.
+  checkGen(client)
   validatePath(path, "remote")
   var mode = mode
   if mode == 0:
@@ -272,6 +309,7 @@ proc rmdir*(client: SFTPClient, path: string) =
   ##   path: Path to the directory to remove
   ##
   ## Note: Directory must be empty to be removed
+  checkGen(client)
   validatePath(path, "remote")
   while true:
     let rc = client.sftp_session.sftp_rmdir(path)
@@ -288,6 +326,7 @@ proc unlink*(client: SFTPClient, path: string) =
   ##
   ## Parameters:
   ##   path: Path to the file to remove
+  checkGen(client)
   validatePath(path, "remote")
   while true:
     let rc = client.sftp_session.sftp_unlink(path)
@@ -305,6 +344,7 @@ proc rename*(client: SFTPClient, sourcefile, destfile: string) {.async.} =
   ## Parameters:
   ##   sourcefile: Current path of the file
   ##   destfile: New path for the file
+  checkGen(client)
   validatePath(sourcefile, "source")
   validatePath(destfile, "destination")
   while true:
@@ -332,6 +372,7 @@ iterator items*(client: SFTPClient, path: string): tuple[name: string, attribute
   ##     echo "File: ", item.name
   ##     echo "Size: ", item.attributes.filesize
   ##   ```
+  checkGen(client)
   validatePath(path, "remote")
   var
     handle: SftpHandle
@@ -382,5 +423,6 @@ proc dir*(client: SFTPClient, path: string): Future[seq[tuple[name: string, attr
   ##     echo "Name: ", file.name
   ##     echo "Size: ", file.attributes.filesize
   ##   ```
+  checkGen(client)
   for item in client.items(path):
     result.add(item)

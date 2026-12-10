@@ -69,6 +69,26 @@ proc close*(channel: SSHChannel): bool =
       break
   return rc == 0
 
+proc closeAndFree*(channel: SSHChannel) =
+  ## Best-effort teardown for error paths. Never raises.
+  if channel.impl == nil:
+    return
+  try:
+    var guard = 0
+    while guard < 50:
+      let rc = channel.impl.channel_close()
+      if rc != LIBSSH2_ERROR_EAGAIN:
+        break
+      try:
+        waitSocketOrRaise(channel.client.session, channel.client.socket,
+                          100)
+      except CatchableError:
+        break
+      inc guard
+    discard channel.impl.channel_free()
+  except CatchableError:
+    discard
+
 proc getExitStatus*(channel: SSHChannel): int {.inline.} =
   channel.impl.channel_get_exit_status()
 
