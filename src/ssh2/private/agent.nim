@@ -1,4 +1,5 @@
-import libssh2, types, strformat
+import libssh2, types, strformat, os, utils
+from times import epochTime
 
 proc initAgent*(session: Session): Agent {.inline.} =
   result = session.agent_init()
@@ -30,10 +31,15 @@ iterator identities*(agent: Agent): AgentPublicKey =
 
 proc authenticate*(agent: Agent, identity: AgentPublicKey, username: string): bool =
   var rc: cint
+  let start = epochTime()
   while true:
     rc = agent.agent_userauth(username, identity)
     if rc != LIBSSH2_ERROR_EAGAIN:
       break
+    if (epochTime() - start) * 1000.0 > sshIoTimeoutMs.float:
+      raise newException(AuthenticationException,
+        &"Authentication with username {username} via ssh-agent timed out!")
+    sleep(10)
   if rc != 0:
     raise newException(AuthenticationException, &"Authentication with username {username} and public key {identity.comment} failed!")
 
