@@ -2,7 +2,9 @@ name: test
 on: [push, pull_request]
 jobs:
   test:
-    uses: nimbase/setup-nim-action/.github/workflows/test.yml@main
+    timeout-minutes: 90
+    # Pin: @main adds concurrency cancel-in-progress, which drops queued macos-15-intel jobs on rapid pushes.
+    uses: nimbase/setup-nim-action/.github/workflows/test.yml@8a47bf731d39381e4b5e18fe0e5d3d579b801b00
     with:
       # GitHub hosted macos-15 (arm64) runners fail acquisition; src/ssh2.nim keeps the Apple Silicon /opt/homebrew/lib rpath.
       os: '[{"os":"ubuntu-latest"},{"os":"macos-15-intel"},{"os":"windows-latest"}]'
