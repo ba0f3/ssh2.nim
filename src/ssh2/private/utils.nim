@@ -188,10 +188,10 @@ proc openStageTempFile*(localPath: string): tuple[file: File, path: string] =
       const winOpenMode = 0x0100 or 0x0080
       let fd = wopenStage(newWideCString(candidate), cint(winOpenFlags), cint(winOpenMode))
       if fd < 0:
-        if errno == EEXIST:
+        if fileExists(candidate):
           continue
         raise newException(SSHException,
-          &"ssh: fail creating temp file {candidate}: errno {errno}")
+          &"ssh: fail creating temp file {candidate}")
       result.path = candidate
       var outFile: File
       if not outFile.open(FileHandle(fd), fmWrite):
