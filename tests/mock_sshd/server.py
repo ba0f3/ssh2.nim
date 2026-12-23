@@ -146,9 +146,9 @@ class FaultInjectingSFTPServer(asyncssh.SFTPServer):
         return None
 
     def stat(self, path):
-        injected = self._no_perms_attrs(path)
-        if injected is not None:
-            return injected
+        if path == NO_PERMS_PATH or path.endswith(b"NO_PERMS"):
+            st = super().stat(path)
+            return asyncssh.SFTPAttrs(size=st.st_size, permissions=None)
         result = super().stat(path)
         if path.endswith(SHORT_SCP_SUFFIX):
             # Return SFTPAttrs: rebuilding an os.stat_result would drop
@@ -160,7 +160,8 @@ class FaultInjectingSFTPServer(asyncssh.SFTPServer):
 
     def fstat(self, file_obj):
         if id(file_obj) in self._no_perms_handles:
-            return asyncssh.SFTPAttrs(size=13, permissions=None)
+            st = super().fstat(file_obj)
+            return asyncssh.SFTPAttrs(size=st.st_size, permissions=None)
         return super().fstat(file_obj)
 
 

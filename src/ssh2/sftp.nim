@@ -75,7 +75,8 @@ proc validatePath(path: string, what: string) =
   if path.len == 0 or '\0' in path:
     raise newException(SSHException, &"sftp: invalid {what} path: {path.repr}")
 
-proc closeHandle*(handle: SftpHandle, session: Session, socket: AsyncSocket) =
+proc closeHandle*(handle: SftpHandle, session: Session, socket: AsyncSocket,
+                   allowWait = true) =
   ## Best-effort SFTP handle close for all exit paths. Never raises.
   if handle == nil:
     return
@@ -85,6 +86,8 @@ proc closeHandle*(handle: SftpHandle, session: Session, socket: AsyncSocket) =
       let rc = handle.sftp_close()
       if rc != LIBSSH2_ERROR_EAGAIN:
         break
+      if not allowWait:
+        break
       if waitsocket(session, socket, 100) <= 0:
         break
       inc guard
@@ -92,7 +95,8 @@ proc closeHandle*(handle: SftpHandle, session: Session, socket: AsyncSocket) =
     discard
 
 proc forceCloseSftpDirHandles*(ssh: SSHClient, onlyState: SftpState,
-                               session: Session, socket: AsyncSocket) =
+                               session: Session, socket: AsyncSocket,
+                               allowWait = true) =
   if ssh == nil or ssh.sftpDirHandles.len == 0:
     return
   if session == nil or socket == nil:
@@ -104,7 +108,7 @@ proc forceCloseSftpDirHandles*(ssh: SSHClient, onlyState: SftpState,
       inc i
       continue
     if box.handle != nil:
-      closeHandle(box.handle, session, socket)
+      closeHandle(box.handle, session, socket, allowWait)
       box.handle = nil
     if box.state != nil:
       box.state.closed = true
@@ -141,6 +145,11 @@ proc initSFTPClient*(ssh: SSHClient): SFTPClient =
 
 proc close*(client: var SFTPClient) =
   ## Closes the SFTP session and frees associated resources.
+  ##
+  ## Parameters:
+  ##   client: The SFTP client to close
+  ##
+  ## Note: Always close the SFTP session when done to free resources.
   checkGen(client)
   if client.state != nil:
     client.state.closed = true
@@ -163,6 +172,8 @@ proc put*(client: SFTPClient, localPath, remotePath: string) {.async.} =
 
   if not localPath.fileExists():
     raise newException(FileNotFoundException, &"{localPath}: No such file or directory")
+  if client.state != nil and client.state.closed:
+    raise newException(SSHException, "sftp: session is closed")
 
   # Open the source before the destination: opening the remote file with
   # TRUNC first would erase an existing remote file if the source then
@@ -238,6 +249,8 @@ proc get*(client: SFTPClient, remotePath, localPath: string) {.async.} =
   ## transfer and memory usage. The transfer is done asynchronously
   ## to prevent blocking the main thread.
   checkGen(client)
+  if (client.state != nil and client.state.closed) or client.sftp_session == nil:
+    raise newException(SSHException, "sftp: session is closed")
   validatePath(remotePath, "remote")
   const blockSize = 1024
   var
@@ -317,6 +330,8 @@ proc mkdir*(client: SFTPClient, path: string, mode: uint64 = 0) =
   ## NB: LIBSSH2_SFTP_S_* constants in the wrapper are decimal, not
   ## octal -- use a 0o literal for the Unix mode.
   checkGen(client)
+  if (client.state != nil and client.state.closed) or client.sftp_session == nil:
+    raise newException(SSHException, "sftp: session is closed")
   validatePath(path, "remote")
   var mode = mode
   if mode == 0:
@@ -340,6 +355,8 @@ proc rmdir*(client: SFTPClient, path: string) =
   ##
   ## Note: Directory must be empty to be removed
   checkGen(client)
+  if (client.state != nil and client.state.closed) or client.sftp_session == nil:
+    raise newException(SSHException, "sftp: session is closed")
   validatePath(path, "remote")
   while true:
     let rc = client.sftp_session.sftp_rmdir(path)
@@ -357,6 +374,8 @@ proc unlink*(client: SFTPClient, path: string) =
   ## Parameters:
   ##   path: Path to the file to remove
   checkGen(client)
+  if (client.state != nil and client.state.closed) or client.sftp_session == nil:
+    raise newException(SSHException, "sftp: session is closed")
   validatePath(path, "remote")
   while true:
     let rc = client.sftp_session.sftp_unlink(path)
@@ -375,6 +394,8 @@ proc rename*(client: SFTPClient, sourcefile, destfile: string) {.async.} =
   ##   sourcefile: Current path of the file
   ##   destfile: New path for the file
   checkGen(client)
+  if (client.state != nil and client.state.closed) or client.sftp_session == nil:
+    raise newException(SSHException, "sftp: session is closed")
   validatePath(sourcefile, "source")
   validatePath(destfile, "destination")
   while true:
@@ -388,14 +409,25 @@ proc rename*(client: SFTPClient, sourcefile, destfile: string) {.async.} =
         &"sftp: {sourcefile}: {client.session.getLastErrorMessage()}")
 
 iterator items*(client: SFTPClient, path: string): tuple[name: string, attributes: SftpAttributes] =
+  ## Iterates over the contents of a remote directory.
+  ##
+  ## Parameters:
+  ##   path: Path to the directory to list
+  ##
+  ## Returns:
+  ##   Iterator yielding tuples containing file names and their attributes
+  ##
+  ## Example:
+  ##   ```nim
+  ##   for item in sftp.items("/remote/dir"):
+  ##     echo "File: ", item.name
+  ##     echo "Size: ", item.attributes.filesize
+  ##   ```
   checkGen(client)
   validatePath(path, "remote")
-  if client.state == nil or client.state.closed or client.sftp_session == nil:
+  if (client.state != nil and client.state.closed) or client.sftp_session == nil:
     raise newException(SSHException, "sftp: session is not active")
   var box: SftpDirHandleBox = nil
-  if client.client != nil:
-    box = SftpDirHandleBox(state: client.state)
-    client.client.sftpDirHandles.add(box)
   var handle: SftpHandle = nil
   var rc: cint
   while true:
@@ -406,8 +438,9 @@ iterator items*(client: SFTPClient, path: string): tuple[name: string, attribute
     else:
       let errmsg = client.session.getLastErrorMessage()
       raise newException(SSHException, &"sftp: {path}: {errmsg}")
-  if box != nil:
-    box.handle = handle
+  if client.client != nil:
+    box = SftpDirHandleBox(state: client.state, handle: handle)
+    client.client.sftpDirHandles.add(box)
   try:
     while true:
       checkGen(client)
@@ -462,5 +495,7 @@ proc dir*(client: SFTPClient, path: string): Future[seq[tuple[name: string, attr
   ##     echo "Size: ", file.attributes.filesize
   ##   ```
   checkGen(client)
+  if (client.state != nil and client.state.closed) or client.sftp_session == nil:
+    raise newException(SSHException, "sftp: session is closed")
   for item in client.items(path):
     result.add(item)

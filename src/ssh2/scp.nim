@@ -135,22 +135,22 @@ proc scpHeaderFilename(localPath, remotePath: string): string =
       raise newException(SSHException,
         &"scp: invalid header filename: {result.repr}")
 
-proc freeChannel(channel: var libssh2.Channel, ssh: SSHClient) =
+proc freeChannel(channel: var libssh2.Channel, ssh: SSHClient,
+                 session: Session, socket: AsyncSocket) =
   ## Best-effort channel teardown for error paths. Never raises.
-  if channel == nil or ssh == nil:
+  if channel == nil:
     return
   try:
-    var guard = 0
-    while guard < 50:
-      let rc = channel.channel_close()
-      if rc != LIBSSH2_ERROR_EAGAIN:
-        break
-      if ssh.session != nil and ssh.socket != nil and
-          waitsocket(ssh.session, ssh.socket, 100) <= 0:
-        break
-      inc guard
-    freeChannelWithOwnership(channel, ssh, ssh.session, ssh.socket,
-      allowWait = false)
+    if ssh != nil:
+      var guard = 0
+      while guard < 50:
+        let rc = channel.channel_close()
+        if rc != LIBSSH2_ERROR_EAGAIN:
+          break
+        if session == nil or socket == nil or waitsocket(session, socket, 100) <= 0:
+          break
+        inc guard
+    freeChannelWithOwnership(channel, ssh, session, socket, allowWait = true)
   except CatchableError:
     discard
 
@@ -340,7 +340,7 @@ proc uploadFile*(scp: SCPClient, localPath, remotePath: string) {.async.} =
     wait(scp.session, scp.socket, channel.channel_wait_closed())
     freeChannelWithOwnership(channel, scp.client, scp.session, scp.socket)
   finally:
-    freeChannel(channel, scp.client)
+    freeChannel(channel, scp.client, scp.session, scp.socket)
 
 proc downloadFile*(scp: SCPClient, remotePath, localPath: string) {.async.} =
   ## Downloads a file from the remote server to the local system using SCP.
@@ -458,4 +458,4 @@ proc downloadFile*(scp: SCPClient, remotePath, localPath: string) {.async.} =
       try: f.close()
       except CatchableError: discard
     removeTempFile(tmpPath)
-    freeChannel(channel, scp.client)
+    freeChannel(channel, scp.client, scp.session, scp.socket)

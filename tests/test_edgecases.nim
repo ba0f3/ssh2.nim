@@ -38,6 +38,18 @@ proc openFdCount(): int =
   else:
     result = -1
 
+proc ensureTwoTmpEntries(sftp: SFTPClient, localDir: string) {.async.} =
+  if useExternalSsh():
+    await sftp.put("LICENSE", "/tmp/edge-iter-a")
+    await sftp.put("LICENSE", "/tmp/edge-iter-b")
+  else:
+    writeFile(localDir / "tmp" / "edge-iter-a", "a")
+    writeFile(localDir / "tmp" / "edge-iter-b", "b")
+
+proc countTmpEntries(sftp: SFTPClient): int =
+  for _ in sftp.items("/tmp"):
+    inc result
+
 # ---------------- offline unit probes (no server) ----------------
 
 proc runUnitProbes() =
@@ -435,35 +447,43 @@ proc runSftpProbes(host: string, port: Port, user, password,
         discard posix.umask(prev)
 
   probe("sftp.items disconnect during iteration raises"):
+    await ensureTwoTmpEntries(sftp, localDir)
+    doAssert countTmpEntries(sftp) >= 2, "need at least two /tmp entries"
     var c2 = newSSHClient()
     await c2.connect(host, user, port, password = password)
     var s2 = c2.initSFTPClient()
     var raised = false
+    var saw = 0
     try:
       for item in s2.items("/tmp"):
+        inc saw
         discard item.name
-        c2.disconnect()
+        if saw >= 2:
+          c2.disconnect()
     except SSHException:
       raised = true
-    doAssert raised, "disconnect during items did not raise"
+    doAssert raised, "disconnect during items did not raise SSHException"
     c2.disconnect()
 
   probe("sftp.items reconnect during iteration raises on continue"):
+    await ensureTwoTmpEntries(sftp, localDir)
+    doAssert countTmpEntries(sftp) >= 2, "need at least two /tmp entries"
     var c2 = newSSHClient()
     await c2.connect(host, user, port, password = password)
     var s2 = c2.initSFTPClient()
-    var sawItem = false
+    var sawItem = 0
     var raised = false
     try:
       for item in s2.items("/tmp"):
-        if not sawItem:
-          discard item.name
-          sawItem = true
+        inc sawItem
+        discard item.name
+        if sawItem == 1:
           await c2.connect(host, user, port, password = password)
           continue
-    except CatchableError:
+    except SSHException:
       raised = true
-    doAssert sawItem and raised, "reconnect during items did not raise on continue"
+    doAssert sawItem >= 1
+    doAssert raised, "reconnect during items did not raise SSHException on continue"
     c2.disconnect()
 
   probe("fresh sftp client works after reconnect during items"):
@@ -494,14 +514,26 @@ proc runSftpProbes(host: string, port: Port, user, password,
     c2.disconnect()
 
   probe("sftp.items close during iteration on continue is safe"):
+    await ensureTwoTmpEntries(sftp, localDir)
+    doAssert countTmpEntries(sftp) >= 2, "need at least two /tmp entries"
     for i in 0 ..< 5:
       var s2 = client.initSFTPClient()
-      for item in s2.items("/tmp"):
-        discard item.name
-        s2.close()
-        break
+      var raised = false
+      var count = 0
+      try:
+        for item in s2.items("/tmp"):
+          inc count
+          discard item.name
+          if count == 1:
+            s2.close()
+            continue
+      except SSHException:
+        raised = true
+      doAssert raised, "close during items on continue did not raise SSHException"
 
   probe("sftp.items close during iteration on break is safe"):
+    await ensureTwoTmpEntries(sftp, localDir)
+    doAssert countTmpEntries(sftp) >= 2, "need at least two /tmp entries"
     for i in 0 ..< 5:
       var s2 = client.initSFTPClient()
       for item in s2.items("/tmp"):

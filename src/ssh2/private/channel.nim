@@ -80,14 +80,19 @@ proc closeAndFree*(channel: var SSHChannel) =
       let rc = channel.impl.channel_close()
       if rc != LIBSSH2_ERROR_EAGAIN:
         break
+      if channel.client == nil:
+        break
       try:
         waitSocketOrRaise(channel.client.session, channel.client.socket,
                           100)
       except CatchableError:
         break
       inc guard
-    freeChannelWithOwnership(channel.impl, channel.client,
-      channel.client.session, channel.client.socket, allowWait = true)
+    if channel.client == nil:
+      freeChannelWithOwnership(channel.impl, nil, nil, nil, allowWait = false)
+    else:
+      freeChannelWithOwnership(channel.impl, channel.client,
+        channel.client.session, channel.client.socket, allowWait = true)
   except CatchableError:
     discard
 
@@ -95,5 +100,9 @@ proc getExitStatus*(channel: SSHChannel): int {.inline.} =
   channel.impl.channel_get_exit_status()
 
 proc free*(channel: var SSHChannel) =
-  freeChannelWithOwnership(channel.impl, channel.client,
-    channel.client.session, channel.client.socket, allowWait = true)
+  if channel.client == nil:
+    freeChannelWithOwnership(channel.impl, nil, nil, nil, allowWait = false)
+  else:
+    freeChannelWithOwnership(channel.impl, channel.client,
+      channel.client.session, channel.client.socket, allowWait = true)
+  channel.impl = nil

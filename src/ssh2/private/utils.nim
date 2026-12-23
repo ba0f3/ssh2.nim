@@ -1,28 +1,18 @@
-import libssh2, types, asyncnet, strformat, strutils, os, nativesockets, random, parseutils
+import libssh2, types, asyncnet, strformat, strutils, os, nativesockets, random, parseutils, times
 
 when defined(windows):
   import winlean
-  {.push header: "#include <io.h>\n#include <fcntl.h>\n#include <sys/stat.h>".}
+  {.push header: "#include <io.h>\n#include <fcntl.h>\n#include <sys/stat.h>\n#include <errno.h>".}
   proc wopenStage(path: WideCString, flags: cint, mode: cint): cint {.
     importc: "_wopen", header: "<io.h>".}
   proc closeCrtFd(fd: cint): cint {.importc: "_close", header: "<io.h>".}
+  proc errnoCrt(): ptr cint {.importc: "_errno", header: "<errno.h>".}
   {.pop.}
 else:
   import posix
 
 template isGenValid*(c: untyped): bool =
   c.client == nil or c.gen == c.client.generation
-
-type ChannelFreeProc* = proc(ch: libssh2.Channel): cint {.nimcall.}
-
-var channelFreeForTest*: ChannelFreeProc = nil
-  ## When set, overrides libssh2 channel_free for unit tests.
-
-proc channelFreeImpl*(ch: libssh2.Channel): cint =
-  if channelFreeForTest != nil:
-    result = channelFreeForTest(ch)
-  else:
-    result = ch.channel_free()
 
 proc waitsocket*(session: Session, socket: AsyncSocket,
                  timeoutMs = sshIoTimeoutMs): int =
@@ -90,25 +80,37 @@ template wait*(session: Session, socket: AsyncSocket, body: untyped) =
 
 proc freeChannelWithOwnership*(ch: var libssh2.Channel, ssh: SSHClient,
                                session: Session, socket: AsyncSocket,
-                               allowWait = true) =
+                               allowWait = true,
+                               freeFn: proc(c: libssh2.Channel): cint {.nimcall.} = nil,
+                               waitFn: proc(): int {.nimcall.} = nil) =
   ## Retries channel_free on EAGAIN; parks the channel on ssh.pendingChannels
   ## if it cannot be freed yet. Clears ch when ownership is transferred.
   if ch == nil:
     return
+  proc callFree(c: libssh2.Channel): cint =
+    if freeFn != nil:
+      freeFn(c)
+    else:
+      c.channel_free()
   if ssh == nil:
-    discard channelFreeImpl(ch)
+    discard callFree(ch)
     ch = nil
     return
   const maxGuard = 50
   var guard = 0
   while true:
-    let rc = channelFreeImpl(ch)
+    let rc = callFree(ch)
     if rc != LIBSSH2_ERROR_EAGAIN:
       ch = nil
       return
-    if not allowWait or session == nil or socket == nil:
+    let needsWait = allowWait and waitFn == nil
+    if needsWait and (session == nil or socket == nil):
       break
-    if waitsocket(session, socket, 100) <= 0:
+    if allowWait:
+      let wrc = if waitFn != nil: waitFn() else: waitsocket(session, socket, 100)
+      if wrc <= 0:
+        break
+    else:
       break
     inc guard
     if guard >= maxGuard:
@@ -122,13 +124,20 @@ proc freeChannelWithOwnership*(ch: var libssh2.Channel, ssh: SSHClient,
     ssh.pendingChannels.add(ch)
   ch = nil
 
-proc drainPendingChannels*(ssh: SSHClient, allowWait = false) =
+proc drainPendingChannels*(ssh: SSHClient, allowWait = false,
+                           freeFn: proc(c: libssh2.Channel): cint {.nimcall.} = nil,
+                           waitFn: proc(): int {.nimcall.} = nil) =
   if ssh == nil or ssh.pendingChannels.len == 0:
     return
   let session = ssh.session
   let socket = ssh.socket
-  if session == nil or socket == nil:
+  if freeFn == nil and (session == nil or socket == nil):
     return
+  proc callFree(c: libssh2.Channel): cint =
+    if freeFn != nil:
+      freeFn(c)
+    else:
+      c.channel_free()
   const maxGuard = 50
   var i = 0
   while i < ssh.pendingChannels.len:
@@ -136,14 +145,19 @@ proc drainPendingChannels*(ssh: SSHClient, allowWait = false) =
     var guard = 0
     block one:
       while true:
-        let rc = channelFreeImpl(ch)
+        let rc = callFree(ch)
         if rc != LIBSSH2_ERROR_EAGAIN:
           ssh.pendingChannels.delete(i)
           break one
         if not allowWait:
           inc i
           break one
-        if waitsocket(session, socket, 100) <= 0:
+        let needsWait = waitFn == nil
+        if needsWait and (session == nil or socket == nil):
+          inc i
+          break one
+        let wrc = if waitFn != nil: waitFn() else: waitsocket(session, socket, 100)
+        if wrc <= 0:
           inc i
           break one
         inc guard
@@ -169,24 +183,27 @@ proc removeTempFile*(path: string) =
   except CatchableError:
     discard
 
-
 var stagePathCounter {.global.} = 0
+var stageRng {.global.}: Rand
+var stageRngInit {.global.} = false
 
 proc openStageTempFile*(localPath: string): tuple[file: File, path: string] =
   ## Creates a private staging file exclusively (O_EXCL); never overwrites.
-  var rng = initRand()
+  if not stageRngInit:
+    stageRng = initRand(getTime().toUnix() xor getCurrentProcessId().int64)
+    stageRngInit = true
   const maxTries = 128
   for _ in 0 ..< maxTries:
     inc stagePathCounter
     let candidate = localPath & ".part." & $getCurrentProcessId() & "." &
-      $stagePathCounter & "." & rng.rand(0xFFFFFF).toHex(6)
+      $stagePathCounter & "." & stageRng.rand(0xFFFFFF).toHex(6)
     when defined(windows):
       # _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY (never 0x0040 = _O_TEMPORARY).
       const winOpenFlags = 0x0001 or 0x0100 or 0x0400 or 0x8000
       const winOpenMode = 0x0100 or 0x0080
       let fd = wopenStage(newWideCString(candidate), cint(winOpenFlags), cint(winOpenMode))
       if fd < 0:
-        if fileExists(candidate):
+        if fileExists(candidate) or dirExists(candidate) or errnoCrt[] == 17:
           continue
         raise newException(SSHException,
           &"ssh: fail creating temp file {candidate}")
@@ -242,8 +259,8 @@ proc currentUmask*(): int =
         if line.startsWith("Umask:"):
           let rest = strip(line["Umask:".len .. ^1])
           var mode: int
-          if rest.len > 0 and rest[0] == '0' and
-              parseOct(rest, mode) == rest.len:
+          if rest.len > 0 and parseOct(rest, mode) == rest.len and
+              mode >= 0 and mode <= 0o777:
             result = mode
             return
     except CatchableError:
@@ -305,4 +322,3 @@ proc commitTempFile*(tmpPath, localPath: string, remoteMode = -1) =
       &"ssh: fail moving {tmpPath} to {localPath}: {e.msg}")
 
 proc `|`*[T](a, b: T): T = cast[T](a or b)
-
