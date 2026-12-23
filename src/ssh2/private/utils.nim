@@ -6,7 +6,7 @@ when defined(windows):
   proc wopenStage(path: WideCString, flags: cint, mode: cint): cint {.
     importc: "_wopen", header: "<io.h>".}
   proc closeCrtFd(fd: cint): cint {.importc: "_close", header: "<io.h>".}
-  proc errnoCrt(): ptr cint {.importc: "_errno", header: "<errno.h>".}
+  proc errnoCrtValue(): cint {.importc: "_errno", header: "<errno.h>".}
   {.pop.}
 else:
   import posix
@@ -203,7 +203,7 @@ proc openStageTempFile*(localPath: string): tuple[file: File, path: string] =
       const winOpenMode = 0x0100 or 0x0080
       let fd = wopenStage(newWideCString(candidate), cint(winOpenFlags), cint(winOpenMode))
       if fd < 0:
-        if fileExists(candidate) or dirExists(candidate) or errnoCrt[] == 17:
+        if fileExists(candidate) or dirExists(candidate) or errnoCrtValue() == 17:
           continue
         raise newException(SSHException,
           &"ssh: fail creating temp file {candidate}")
