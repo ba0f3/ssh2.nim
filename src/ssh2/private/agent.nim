@@ -1,4 +1,4 @@
-import libssh2, types, strformat, os, utils
+import libssh2, types, strformat, os
 from times import epochTime
 
 proc initAgent*(session: Session): Agent {.inline.} =

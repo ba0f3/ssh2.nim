@@ -1,4 +1,4 @@
-import os, libssh2, types, strformat, utils
+import os, libssh2, types, strformat
 from times import epochTime
 
 when defined(windows):
