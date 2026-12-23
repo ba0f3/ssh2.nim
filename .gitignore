@@ -1,3 +1,28 @@
 nimcache/
 nimblecache/
 htmldocs/
+# compiled test binaries (nimble test builds these next to the sources)
+tests/test_exec
+tests/test_exec_pkey
+tests/test_issue20
+tests/test_scp
+tests/test_sftp
+tests/test_stress
+tests/test_offline
+tests/test_edgecases
+tests/nimcache/
+# local download copies written by the integration tests into the repo
+# root in external-sshd mode (exact names: a TEST* glob would also match
+# tests/ on case-insensitive filesystems)
+/TEST
+/TEST-space
+/TEST-missing
+/TEST-after-failures
+/TEST-sentinel
+/TEST-readerror
+# mock SSH server bytecode caches and local venv
+tests/mock_sshd/__pycache__/
+.venv-mock/
+
+# macOS Finder metadata
+.DS_Store
