@@ -181,8 +181,8 @@ proc openStageTempFile*(localPath: string): tuple[file: File, path: string] =
     let candidate = localPath & ".part." & $getCurrentProcessId() & "." &
       $stagePathCounter & "." & rng.rand(0xFFFFFF).toHex(6)
     when defined(windows):
-      # MSVC _open/_wopen flags (avoid _-prefixed identifiers; _ is special in Nim).
-      const winOpenFlags = 0x0001 or 0x0100 or 0x0040 or 0x8000
+      # _O_WRONLY | _O_CREAT | _O_EXCL (0x0400; do not use 0x0040 = _O_TEMPORARY).
+      const winOpenFlags = 0x0001 or 0x0100 or 0x0400
       const winOpenMode = 0x0100 or 0x0080
       let fd = wopenStage(newWideCString(candidate), cint(winOpenFlags), cint(winOpenMode))
       if fd < 0:
