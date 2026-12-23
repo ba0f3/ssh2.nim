@@ -6,8 +6,8 @@ jobs:
     uses: nimbase/setup-nim-action/.github/workflows/test.yml@8a47bf731d39381e4b5e18fe0e5d3d579b801b00
     secrets: inherit
     with:
-      # GitHub hosted macos-15 (arm64) runners fail acquisition; src/ssh2.nim keeps the Apple Silicon /opt/homebrew/lib rpath.
-      os: '[{"os":"ubuntu-latest"},{"os":"macos-15-intel"},{"os":"windows-latest"}]'
+      # macos-15-intel often hits the 15m queue cap with zero steps; macos-14 is Intel and usually acquires faster.
+      os: '[{"os":"ubuntu-latest"},{"os":"macos-14"},{"os":"windows-latest"}]'
       pre-install-command: |
         case "$RUNNER_OS" in
           Linux) sudo apt-get update && sudo apt-get install -y libssh2-1-dev ;;
