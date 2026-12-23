@@ -246,7 +246,7 @@ suite "sftpRemoteMode (no server)":
 
   test "permissions flag returns masked mode":
     var attrs: SftpAttributes
-    attrs.flags = 0x00000004'u64
+    attrs.flags = culong(0x00000004)
     attrs.permissions = 0o100644
     check sftpRemoteMode(attrs) == 0o644
 
