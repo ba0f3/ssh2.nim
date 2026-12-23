@@ -6,7 +6,8 @@ when defined(windows):
   proc wopenStage(path: WideCString, flags: cint, mode: cint): cint {.
     importc: "_wopen", header: "<io.h>".}
   proc closeCrtFd(fd: cint): cint {.importc: "_close", header: "<io.h>".}
-  proc errnoCrtValue(): cint {.importc: "_errno", header: "<errno.h>".}
+  proc errnoCrtValue(): cint =
+    {.emit: "result = *_errno();".}
   {.pop.}
 else:
   import posix
