@@ -2,6 +2,13 @@ import libssh2
 from asyncnet import AsyncSocket
 
 type
+  SftpState* = ref object
+    closed*: bool
+
+  SftpDirHandleBox* = ref object
+    handle*: SftpHandle
+    state*: SftpState
+
   SSHClient* = ref object of RootObj
     socket*: AsyncSocket
     session*: Session
@@ -14,6 +21,10 @@ type
       ## connect cleanup, disconnect). Child transfer clients snapshot
       ## this at creation; a mismatch means they reference a freed
       ## session and must refuse to run.
+    pendingChannels*: seq[libssh2.Channel]
+      ## Channels that could not be channel_free()d yet (persistent EAGAIN).
+    sftpDirHandles*: seq[SftpDirHandleBox]
+      ## Live SFTP directory iterators; closed on disconnect / sftp.close.
 
   SCPClient* = object
     session*: Session
@@ -30,6 +41,7 @@ type
     sftp_session*: Sftp
     client*: SSHClient
     gen*: uint64
+    state*: SftpState
 
   SSHChannel* = object
     impl*: libssh2.Channel
@@ -38,4 +50,3 @@ type
   SSHException* = object of IOError
   AuthenticationException* = object of SSHException
   FileNotFoundException* = object of SSHException
-

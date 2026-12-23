@@ -2,6 +2,7 @@ import libssh2, types, session, utils, streams
 
 proc initChannel*(ssh: SSHClient): SSHChannel =
   ## Establish a generic session channel
+  drainPendingChannels(ssh, allowWait = false)
   result.client = ssh
   while true:
     result.impl = ssh.session.channel_open_session()
@@ -69,7 +70,7 @@ proc close*(channel: SSHChannel): bool =
       break
   return rc == 0
 
-proc closeAndFree*(channel: SSHChannel) =
+proc closeAndFree*(channel: var SSHChannel) =
   ## Best-effort teardown for error paths. Never raises.
   if channel.impl == nil:
     return
@@ -85,15 +86,14 @@ proc closeAndFree*(channel: SSHChannel) =
       except CatchableError:
         break
       inc guard
-    discard channel.impl.channel_free()
+    freeChannelWithOwnership(channel.impl, channel.client,
+      channel.client.session, channel.client.socket, allowWait = true)
   except CatchableError:
     discard
 
 proc getExitStatus*(channel: SSHChannel): int {.inline.} =
   channel.impl.channel_get_exit_status()
 
-#proc getExitSignal*(channel: SSHChannel): int {.inline.} =
-#  channel.impl.channel_get_exit_signal()
-
-proc free*(channel: SSHChannel) =
-  discard channel.impl.channel_free()
+proc free*(channel: var SSHChannel) =
+  freeChannelWithOwnership(channel.impl, channel.client,
+    channel.client.session, channel.client.socket, allowWait = true)

@@ -135,10 +135,9 @@ proc scpHeaderFilename(localPath, remotePath: string): string =
       raise newException(SSHException,
         &"scp: invalid header filename: {result.repr}")
 
-proc freeChannel(channel: libssh2.Channel, session: Session,
-                 socket: AsyncSocket) =
+proc freeChannel(channel: var libssh2.Channel, ssh: SSHClient) =
   ## Best-effort channel teardown for error paths. Never raises.
-  if channel == nil:
+  if channel == nil or ssh == nil:
     return
   try:
     var guard = 0
@@ -146,10 +145,12 @@ proc freeChannel(channel: libssh2.Channel, session: Session,
       let rc = channel.channel_close()
       if rc != LIBSSH2_ERROR_EAGAIN:
         break
-      if waitsocket(session, socket, 100) <= 0:
+      if ssh.session != nil and ssh.socket != nil and
+          waitsocket(ssh.session, ssh.socket, 100) <= 0:
         break
       inc guard
-    discard channel.channel_free()
+    freeChannelWithOwnership(channel, ssh, ssh.session, ssh.socket,
+      allowWait = false)
   except CatchableError:
     discard
 
@@ -258,6 +259,7 @@ proc initSCPClient*(ssh: SSHClient): SCPClient =
   result.socket = ssh.socket
   result.client = ssh
   result.gen = ssh.generation
+  drainPendingChannels(ssh, allowWait = false)
 
 proc scpHeaderMode*(header, remotePath: string): int =
   ## Extracts the Unix mode bits from a validated `C<mode> ...` line.
@@ -336,10 +338,9 @@ proc uploadFile*(scp: SCPClient, localPath, remotePath: string) {.async.} =
     wait(scp.session, scp.socket, channel.channel_send_eof())
     wait(scp.session, scp.socket, channel.channel_wait_eof())
     wait(scp.session, scp.socket, channel.channel_wait_closed())
-    discard channel.channel_free()
-    channel = nil
+    freeChannelWithOwnership(channel, scp.client, scp.session, scp.socket)
   finally:
-    freeChannel(channel, scp.session, scp.socket)
+    freeChannel(channel, scp.client)
 
 proc downloadFile*(scp: SCPClient, remotePath, localPath: string) {.async.} =
   ## Downloads a file from the remote server to the local system using SCP.
@@ -412,9 +413,9 @@ proc downloadFile*(scp: SCPClient, remotePath, localPath: string) {.async.} =
 
     # Stage in a sibling temp file: localPath stays intact until the
     # transfer and its trailing ACK both succeed.
-    tmpPath = tempDownloadPath(localPath)
-    f = open(tmpPath, fmWrite)
-    stageTempFile(tmpPath)
+    let staged = openStageTempFile(localPath)
+    tmpPath = staged.path
+    f = staged.file
     var received: int64 = 0
     while received < size:
       let rc = channel.channel_read(addr buffer,
@@ -451,11 +452,10 @@ proc downloadFile*(scp: SCPClient, remotePath, localPath: string) {.async.} =
       wait(scp.session, scp.socket, channel.channel_wait_closed())
     except CatchableError:
       discard
-    discard channel.channel_free()
-    channel = nil
+    freeChannelWithOwnership(channel, scp.client, scp.session, scp.socket)
   finally:
     if f != nil:
       try: f.close()
       except CatchableError: discard
     removeTempFile(tmpPath)
-    freeChannel(channel, scp.session, scp.socket)
+    freeChannel(channel, scp.client)

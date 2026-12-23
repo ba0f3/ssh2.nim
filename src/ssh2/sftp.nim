@@ -60,13 +60,22 @@ proc c_sftp_fstat_ex(h: SftpHandle, attrs: ptr SftpAttributes,
   ## (a struct copy, so retrieval would be lost) and the plain
   ## libssh2_sftp_fstat name is a C macro, not an exported symbol.
 
+
+const sftpAttrPermissions* = 0x00000004'u64
+
+proc sftpRemoteMode*(attrs: SftpAttributes): int =
+  ## Remote Unix mode bits when SFTP attrs include LIBSSH2_SFTP_ATTR_PERMISSIONS.
+  if (attrs.flags.uint64 and sftpAttrPermissions) == 0'u64:
+    return -1
+  attrs.permissions.int and 0o777
+
 proc validatePath(path: string, what: string) =
   ## libssh2 takes paths as (ptr, len) but some C calls treat them as
   ## NUL-terminated; an embedded NUL would silently truncate the path.
   if path.len == 0 or '\0' in path:
     raise newException(SSHException, &"sftp: invalid {what} path: {path.repr}")
 
-proc closeHandle(handle: SftpHandle, session: Session, socket: AsyncSocket) =
+proc closeHandle*(handle: SftpHandle, session: Session, socket: AsyncSocket) =
   ## Best-effort SFTP handle close for all exit paths. Never raises.
   if handle == nil:
     return
@@ -81,6 +90,25 @@ proc closeHandle(handle: SftpHandle, session: Session, socket: AsyncSocket) =
       inc guard
   except CatchableError:
     discard
+
+proc forceCloseSftpDirHandles*(ssh: SSHClient, onlyState: SftpState,
+                               session: Session, socket: AsyncSocket) =
+  if ssh == nil or ssh.sftpDirHandles.len == 0:
+    return
+  if session == nil or socket == nil:
+    return
+  var i = 0
+  while i < ssh.sftpDirHandles.len:
+    let box = ssh.sftpDirHandles[i]
+    if onlyState != nil and box.state != onlyState:
+      inc i
+      continue
+    if box.handle != nil:
+      closeHandle(box.handle, session, socket)
+      box.handle = nil
+    if box.state != nil:
+      box.state.closed = true
+    ssh.sftpDirHandles.delete(i)
 
 proc initSFTPClient*(ssh: SSHClient): SFTPClient =
   ## Creates a new SFTP client from an existing SSH connection.
@@ -99,6 +127,8 @@ proc initSFTPClient*(ssh: SSHClient): SFTPClient =
   result.socket = ssh.socket
   result.client = ssh
   result.gen = ssh.generation
+  result.state = SftpState(closed: false)
+  drainPendingChannels(ssh, allowWait = false)
 
   while true:
     result.sftp_session = sftp_init(ssh.session)
@@ -111,12 +141,12 @@ proc initSFTPClient*(ssh: SSHClient): SFTPClient =
 
 proc close*(client: var SFTPClient) =
   ## Closes the SFTP session and frees associated resources.
-  ##
-  ## Parameters:
-  ##   client: The SFTP client to close
-  ##
-  ## Note: Always close the SFTP session when done to free resources.
   checkGen(client)
+  if client.state != nil:
+    client.state.closed = true
+  if client.client != nil and client.session != nil and client.socket != nil:
+    forceCloseSftpDirHandles(client.client, client.state,
+      client.session, client.socket)
   if client.sftp_session != nil:
     discard client.sftp_session.sftp_shutdown()
     client.sftp_session = nil
@@ -232,9 +262,9 @@ proc get*(client: SFTPClient, remotePath, localPath: string) {.async.} =
 
     # Stage in a sibling temp file locked to owner-only access:
     # localPath stays intact with its own permissions until EOF.
-    tmpPath = tempDownloadPath(localPath)
-    f = open(tmpPath, fmWrite)
-    stageTempFile(tmpPath)
+    let staged = openStageTempFile(localPath)
+    tmpPath = staged.path
+    f = staged.file
 
     # Best-effort remote mode for a new destination file (existing
     # destinations keep their own permissions at commit).
@@ -246,7 +276,7 @@ proc get*(client: SFTPClient, remotePath, localPath: string) {.async.} =
         if frc == LIBSSH2_ERROR_EAGAIN:
           waitSocketOrRaise(client.session, client.socket)
         elif frc == 0:
-          remoteMode = attrs.permissions.int and 0o7777
+          remoteMode = sftpRemoteMode(attrs)
           break fstatBlock
         else:
           break fstatBlock
@@ -358,25 +388,16 @@ proc rename*(client: SFTPClient, sourcefile, destfile: string) {.async.} =
         &"sftp: {sourcefile}: {client.session.getLastErrorMessage()}")
 
 iterator items*(client: SFTPClient, path: string): tuple[name: string, attributes: SftpAttributes] =
-  ## Iterates over the contents of a remote directory.
-  ##
-  ## Parameters:
-  ##   path: Path to the directory to list
-  ##
-  ## Returns:
-  ##   Iterator yielding tuples containing file names and their attributes
-  ##
-  ## Example:
-  ##   ```nim
-  ##   for item in sftp.items("/remote/dir"):
-  ##     echo "File: ", item.name
-  ##     echo "Size: ", item.attributes.filesize
-  ##   ```
   checkGen(client)
   validatePath(path, "remote")
-  var
-    handle: SftpHandle
-    rc: cint
+  if client.state == nil or client.state.closed or client.sftp_session == nil:
+    raise newException(SSHException, "sftp: session is not active")
+  var box: SftpDirHandleBox = nil
+  if client.client != nil:
+    box = SftpDirHandleBox(state: client.state)
+    client.client.sftpDirHandles.add(box)
+  var handle: SftpHandle = nil
+  var rc: cint
   while true:
     handle = client.sftp_session.sftp_opendir(path, flags = 0, mode = 0)
     if handle != nil: break
@@ -385,9 +406,14 @@ iterator items*(client: SFTPClient, path: string): tuple[name: string, attribute
     else:
       let errmsg = client.session.getLastErrorMessage()
       raise newException(SSHException, &"sftp: {path}: {errmsg}")
-
+  if box != nil:
+    box.handle = handle
   try:
     while true:
+      checkGen(client)
+      if client.state == nil or client.state.closed or client.sftp_session == nil:
+        raise newException(SSHException,
+          "sftp: session closed during directory listing")
       const blockSize = 512
       var
         name: array[blockSize, char]
@@ -399,13 +425,25 @@ iterator items*(client: SFTPClient, path: string): tuple[name: string, attribute
         waitSocketOrRaise(client.session, client.socket)
       if rc > 0:
         yield ($cast[cstring](addr name[0]), attrs)
+        checkGen(client)
+        if client.state == nil or client.state.closed or client.sftp_session == nil:
+          raise newException(SSHException,
+            "sftp: session closed during directory listing")
       elif rc == 0:
-        break # clean end of directory
+        break
       else:
         let errmsg = client.session.getLastErrorMessage()
         raise newException(SSHException, &"sftp: error listing {path}: {errmsg} ({rc})")
   finally:
-    closeHandle(handle, client.session, client.socket)
+    if box != nil and client.client != nil:
+      let idx = client.client.sftpDirHandles.find(box)
+      if idx >= 0:
+        client.client.sftpDirHandles.delete(idx)
+    if handle != nil and isGenValid(client) and client.state != nil and
+        not client.state.closed and client.sftp_session != nil:
+      closeHandle(handle, client.session, client.socket)
+    if box != nil:
+      box.handle = nil
 
 proc dir*(client: SFTPClient, path: string): Future[seq[tuple[name: string, attributes: SftpAttributes]]] {.async.} =
   ## Lists the contents of a remote directory asynchronously.

@@ -8,6 +8,8 @@
 ## external sshd with SSH2_TEST_INTEGRATION=1.
 
 import asyncdispatch, os, sequtils, strutils, times
+when defined(posix):
+  import posix
 import ssh2
 import ssh2/scp
 import ssh2/sftp
@@ -207,6 +209,14 @@ proc runExecProbes(host: string, port: Port, user, password: string) {.async.} =
     doAssert code == 0, "bigout exit=" & $code & " err=" & errp.repr
     doAssert outp.len == 131072 + 1, "bigout len=" & $outp.len
     doAssert outp[^1] == '\n'
+  probe("execCommand remains usable after transfer and exec stress"):
+    let scpStress = client.initSCPClient()
+    await scpStress.uploadFile("LICENSE", "/tmp/exec-stress")
+    discard await client.execCommand("echo stress-1")
+    discard await client.execCommand("exit 5")
+    let (outp, _, code) = await client.execCommand("echo stress-after")
+    doAssert code == 0 and outp == "stress-after\n"
+
   probe("exec repeated failures keep session usable"):
     for i in 0 ..< 5:
       let (_, _, c) = await client.execCommand("no-such-command-ssh2-test")
@@ -389,6 +399,126 @@ proc runSftpProbes(host: string, port: Port, user, password,
         break
     let files = await sftp.dir("/tmp")
     doAssert files.len >= 0, "dir after breaks failed"
+
+  when defined(posix):
+    probe("sftp/scp downloads honor umask for new files"):
+      if useExternalSsh():
+        return
+      let prev = posix.umask(Mode(0o077))
+      try:
+        writeFile(localDir / "umask-src", "umask-content")
+        writeFile(localDir / "tmp" / "umask-remote644", "umask-content")
+        setFilePermissions(localDir / "tmp" / "umask-remote644",
+          {fpUserRead, fpUserWrite, fpGroupRead, fpOthersRead})
+        writeFile(localDir / "tmp" / "umask-remote777", "umask-content")
+        setFilePermissions(localDir / "tmp" / "umask-remote777",
+          {fpUserRead, fpUserWrite, fpUserExec, fpGroupRead, fpGroupWrite,
+           fpGroupExec, fpOthersRead, fpOthersWrite, fpOthersExec})
+        let scpLocal = client.initSCPClient()
+        let dest644 = localDir / "umask-scp-new644"
+        let dest777 = localDir / "umask-scp-new777"
+        removeFile(dest644); removeFile(dest777)
+        await scpLocal.downloadFile("/tmp/umask-remote644", dest644)
+        await scpLocal.downloadFile("/tmp/umask-remote777", dest777)
+        doAssert getFilePermissions(dest644) == {fpUserRead, fpUserWrite}
+        doAssert getFilePermissions(dest777) == {fpUserRead, fpUserWrite, fpUserExec}
+        let destSftp = localDir / "umask-sftp-new644"
+        removeFile(destSftp)
+        await sftp.get("/tmp/umask-remote644", destSftp)
+        doAssert getFilePermissions(destSftp) == {fpUserRead, fpUserWrite}
+        let keep = localDir / "umask-scp-keep"
+        writeFile(keep, "old")
+        setFilePermissions(keep, {fpUserRead, fpUserWrite, fpGroupRead})
+        await scpLocal.downloadFile("/tmp/umask-remote644", keep)
+        doAssert getFilePermissions(keep) == {fpUserRead, fpUserWrite, fpGroupRead}
+      finally:
+        discard posix.umask(prev)
+
+  probe("sftp.items disconnect during iteration raises"):
+    var c2 = newSSHClient()
+    await c2.connect(host, user, port, password = password)
+    var s2 = c2.initSFTPClient()
+    var raised = false
+    try:
+      for item in s2.items("/tmp"):
+        discard item.name
+        c2.disconnect()
+    except SSHException:
+      raised = true
+    doAssert raised, "disconnect during items did not raise"
+    c2.disconnect()
+
+  probe("sftp.items reconnect during iteration raises on continue"):
+    var c2 = newSSHClient()
+    await c2.connect(host, user, port, password = password)
+    var s2 = c2.initSFTPClient()
+    var sawItem = false
+    var raised = false
+    try:
+      for item in s2.items("/tmp"):
+        if not sawItem:
+          discard item.name
+          sawItem = true
+          await c2.connect(host, user, port, password = password)
+          continue
+    except CatchableError:
+      raised = true
+    doAssert sawItem and raised, "reconnect during items did not raise on continue"
+    c2.disconnect()
+
+  probe("fresh sftp client works after reconnect during items"):
+    var c3 = newSSHClient()
+    defer: c3.disconnect()
+    await c3.connect(host, user, port, password = password)
+    var s3 = c3.initSFTPClient()
+    defer: s3.close()
+    discard await s3.dir("/tmp")
+
+  probe("sftp.items disconnect during iteration break is safe"):
+    var c2 = newSSHClient()
+    await c2.connect(host, user, port, password = password)
+    var s2 = c2.initSFTPClient()
+    for item in s2.items("/tmp"):
+      c2.disconnect()
+      break
+    c2.disconnect()
+
+  probe("sftp.items reconnect during iteration break is safe"):
+    var c2 = newSSHClient()
+    await c2.connect(host, user, port, password = password)
+    var s2 = c2.initSFTPClient()
+    for item in s2.items("/tmp"):
+      discard item.name
+      await c2.connect(host, user, port, password = password)
+      break
+    c2.disconnect()
+
+  probe("sftp.items close during iteration on continue is safe"):
+    for i in 0 ..< 5:
+      var s2 = client.initSFTPClient()
+      for item in s2.items("/tmp"):
+        discard item.name
+        s2.close()
+        break
+
+  probe("sftp.items close during iteration on break is safe"):
+    for i in 0 ..< 5:
+      var s2 = client.initSFTPClient()
+      for item in s2.items("/tmp"):
+        s2.close()
+        break
+
+  probe("sftp get without permissions attrs keeps private local mode"):
+    if useExternalSsh():
+      return
+    writeFile(localDir / "tmp" / "NO_PERMS", "no-perms-data")
+    let dest = localDir / "no-perms-local"
+    removeFile(dest)
+    await sftp.get("/tmp/NO_PERMS", dest)
+    doAssert readFile(dest) == "no-perms-data"
+    when defined(posix):
+      doAssert getFilePermissions(dest) == {fpUserRead, fpUserWrite},
+        "missing perms attrs must not create empty mode"
 
   probe("sftp double close is safe"):
     var s2 = client.initSFTPClient()

@@ -29,6 +29,7 @@ PASSWORD = "secret"
 # bounded-EAGAIN / atomic-download regressions).
 SHORT_SCP_SUFFIX = b"SHORT_SCP"
 SHORT_SCP_EXTRA = 4096
+NO_PERMS_PATH = b"/tmp/NO_PERMS"
 
 
 def load_authorized_key(script_dir):
@@ -108,6 +109,7 @@ class FaultInjectingSFTPServer(asyncssh.SFTPServer):
         super().__init__(*args, **kwargs)
         self._fail_read_handles = set()
         self._short_scp_handles = set()
+        self._no_perms_handles = set()
 
     def open(self, path, pflags, attrs):
         handle = super().open(path, pflags, attrs)
@@ -121,6 +123,8 @@ class FaultInjectingSFTPServer(asyncssh.SFTPServer):
                 handle.short_scp = True
             except (AttributeError, TypeError):
                 self._short_scp_handles.add(id(handle))
+        if path == NO_PERMS_PATH or path.endswith(b"NO_PERMS"):
+            self._no_perms_handles.add(id(handle))
         return handle
 
     async def read(self, file_obj, offset, size):
@@ -136,7 +140,15 @@ class FaultInjectingSFTPServer(asyncssh.SFTPServer):
                 await asyncio.sleep(30)
         return super().read(file_obj, offset, size)
 
+    def _no_perms_attrs(self, path, size=13):
+        if path == NO_PERMS_PATH or path.endswith(b"NO_PERMS"):
+            return asyncssh.SFTPAttrs(size=size, permissions=None)
+        return None
+
     def stat(self, path):
+        injected = self._no_perms_attrs(path)
+        if injected is not None:
+            return injected
         result = super().stat(path)
         if path.endswith(SHORT_SCP_SUFFIX):
             # Return SFTPAttrs: rebuilding an os.stat_result would drop
@@ -145,6 +157,11 @@ class FaultInjectingSFTPServer(asyncssh.SFTPServer):
             attrs.size = (attrs.size or 0) + SHORT_SCP_EXTRA
             return attrs
         return result
+
+    def fstat(self, file_obj):
+        if id(file_obj) in self._no_perms_handles:
+            return asyncssh.SFTPAttrs(size=13, permissions=None)
+        return super().fstat(file_obj)
 
 
 async def run_server(port, root, script_dir):

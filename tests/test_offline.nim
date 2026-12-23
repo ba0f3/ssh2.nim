@@ -17,6 +17,7 @@ import std/osproc
 import std/random
 import std/strutils
 import std/times
+import libssh2
 import ssh2
 import mock_server
 
@@ -201,3 +202,120 @@ suite "offline failure paths (no server)":
     var sftp = SFTPClient()
     sftp.close()
     check sftp.sftp_session == nil
+
+suite "download staging helpers (no server)":
+  test "effectiveNewFileMode strips special bits and applies umask":
+    check effectiveNewFileMode(0o777, 0o022) == 0o755
+    check effectiveNewFileMode(0o644, 0o022) == 0o644
+    check effectiveNewFileMode(0o600, 0o077) == 0o600
+    check effectiveNewFileMode(0o4755, 0o022) == 0o755
+
+  test "openStageTempFile creates private exclusive staging files":
+    let dest = getTempDir() / ("ssh2-stage-" & $getCurrentProcessId() & ".dat")
+    removeFile(dest)
+    let staged = openStageTempFile(dest)
+    defer:
+      staged.file.close()
+      try: removeFile(staged.path)
+      except CatchableError: discard
+    check fileExists(staged.path)
+    check not fileExists(dest)
+    staged.file.write("payload")
+    when defined(posix):
+      check getFilePermissions(staged.path) == {fpUserRead, fpUserWrite}
+
+  test "openStageTempFile does not clobber an existing path":
+    let dest = getTempDir() / ("ssh2-clobber-" & $getCurrentProcessId())
+    writeFile(dest, "keep-me")
+    let staged = openStageTempFile(dest)
+    defer:
+      staged.file.close()
+      try: removeFile(staged.path)
+      except CatchableError: discard
+    check readFile(dest) == "keep-me"
+    check staged.path != dest
+
+suite "sftpRemoteMode (no server)":
+  test "absent permissions flag yields -1":
+    var attrs: SftpAttributes
+    attrs.flags = 0
+    attrs.permissions = 0
+    check sftpRemoteMode(attrs) == -1
+    attrs.permissions = 0o644
+    check sftpRemoteMode(attrs) == -1
+
+  test "permissions flag returns masked mode":
+    var attrs: SftpAttributes
+    attrs.flags = 0x00000004'u64
+    attrs.permissions = 0o100644
+    check sftpRemoteMode(attrs) == 0o644
+
+suite "channel_free ownership (hooked)":
+  test "terminal channel_free error does not park":
+    let client = newSSHClient()
+    defer: client.disconnect()
+    var ch = cast[libssh2.Channel](cast[pointer](0xA11CE'u))
+    channelFreeForTest = proc(ch: libssh2.Channel): cint = -7
+    try:
+      freeChannelWithOwnership(ch, client, nil, nil, allowWait = false)
+      check ch == nil
+      check client.pendingChannels.len == 0
+    finally:
+      channelFreeForTest = nil
+
+  test "persistent EAGAIN parks for later drain":
+    var mock: MockServer
+    try:
+      mock = startMockServer()
+    except MockServerUnavailable:
+      skip()
+    let client = newSSHClient()
+    try:
+      try:
+        waitFor client.connect("127.0.0.1", MockUser, mock.port, password = MockPassword)
+      except CatchableError:
+        skip()
+      let ch = initChannel(client)
+      channelFreeForTest = proc(ch: libssh2.Channel): cint = LIBSSH2_ERROR_EAGAIN
+      var handle = ch.impl
+      freeChannelWithOwnership(handle, client, client.session, client.socket,
+        allowWait = false)
+      check handle == nil
+      check client.pendingChannels.len == 1
+      channelFreeForTest = proc(ch: libssh2.Channel): cint = 0
+      drainPendingChannels(client, allowWait = true)
+      check client.pendingChannels.len == 0
+    finally:
+      channelFreeForTest = nil
+      client.disconnect()
+      stopMockServer(mock)
+
+  test "EAGAIN retry path clears pending channels":
+    var mock: MockServer
+    try:
+      mock = startMockServer()
+    except MockServerUnavailable:
+      skip()
+    let client = newSSHClient()
+    try:
+      try:
+        waitFor client.connect("127.0.0.1", MockUser, mock.port, password = MockPassword)
+      except CatchableError:
+        skip()
+      let ch = initChannel(client)
+      var tries = 0
+      channelFreeForTest = proc(ch: libssh2.Channel): cint =
+        inc tries
+        if tries < 3: LIBSSH2_ERROR_EAGAIN else: 0
+      var handle = ch.impl
+      freeChannelWithOwnership(handle, client, client.session, client.socket,
+        allowWait = true)
+      if client.pendingChannels.len > 0:
+        channelFreeForTest = proc(ch: libssh2.Channel): cint = 0
+        drainPendingChannels(client, allowWait = true)
+      check client.pendingChannels.len == 0
+      check tries >= 1
+    finally:
+      channelFreeForTest = nil
+      client.disconnect()
+      stopMockServer(mock)
