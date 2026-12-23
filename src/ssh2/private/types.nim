@@ -1,6 +1,9 @@
 import libssh2
 from asyncnet import AsyncSocket
 
+var sshIoTimeoutMs* = 30_000
+  ## Maximum time a socket may stay unready during EAGAIN retries.
+
 type
   SftpState* = ref object
     closed*: bool

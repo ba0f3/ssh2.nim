@@ -9,9 +9,6 @@ when defined(windows):
 else:
   import posix
 
-var sshIoTimeoutMs* = 30_000
-  ## Maximum time a socket may stay unready during EAGAIN retries.
-
 template isGenValid*(c: untyped): bool =
   c.client == nil or c.gen == c.client.generation
 
